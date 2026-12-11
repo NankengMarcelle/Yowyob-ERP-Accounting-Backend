@@ -69,6 +69,8 @@ public class SecurityConfig {
                         // Documents légaux (CGU, confidentialité, cookies) : textes publics relayés
                         // depuis le kernel et mis en cache ; lecture sans authentification.
                         .pathMatchers(HttpMethod.GET, "/api/legal-documents/**").permitAll()
+                        // Sonde de déploiement du pipeline : doit précéder "/api/accounting/**".
+                        .pathMatchers(HttpMethod.GET, "/api/accounting/health").permitAll()
                         .pathMatchers("/api/auth/**",
                                 "/swagger-ui/**",
                                 "/swagger-ui.html",

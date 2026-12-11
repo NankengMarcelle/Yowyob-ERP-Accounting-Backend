@@ -6,23 +6,26 @@
 #   - PostgreSQL  "database:5432"  -> base dédiée "accounting"
 #   - Kafka       "kafka:29092"    -> SASL_PLAINTEXT / SCRAM-SHA-256 (user dédié accounting)
 #   - kernel-core "kernel-core-kernel-layer-1:8080" -> validation auth (client dédié)
-#   - Traefik (providers.docker.network=yowyob) -> accounting.yowyob.com
+#   - Traefik (providers.docker.network=yowyob) -> ${DOMAINE}/api (front à la racine du même domaine)
 # Redis : sidecar privé (cache + AuthService). Elasticsearch & OCR : désactivés.
-# Secrets (mots de passe) : dans .env côté serveur (gitignoré) — cette app ne lit pas les *_FILE.
+# Secrets (mots de passe) : dans .env côté serveur (gitignoré, chmod 600) — cette app ne lit pas
+# les *_FILE, les valeurs y sont donc en clair.
+# Image et domaine : APP_IMAGE est écrite par le pipeline (stsafack/yowyob-deploy-agent),
+# DOMAINE vaut accounting-dev.yowyob.com en développement, accounting.yowyob.com en production.
 # ==============================================================
 services:
 
-  erp-accounting-backend:
-    image: "${ACCOUNTING_IMAGE:?ACCOUNTING_IMAGE requis - ex accounting/backend:main}"
-    container_name: erp-accounting-backend
+  accounting-backend:
+    image: "${APP_IMAGE:?APP_IMAGE requis (écrite par le pipeline)}"
+    container_name: accounting-backend
     pull_policy: never            # image construite localement par le job CI build
     restart: unless-stopped
     env_file: [.env]
     environment:
       SPRING_PROFILES_ACTIVE: "prod"
       SERVER_PORT: "8081"
-      # Derrière le path-routing Traefik (/accounting-api + stripprefix), honorer
-      # X-Forwarded-Prefix pour que springdoc/Swagger préfixe correctement ses URLs.
+      # Derrière Traefik, honorer les en-têtes X-Forwarded-* (schéma https, hôte) pour que
+      # springdoc/Swagger et les redirections construisent des URLs correctes.
       SERVER_FORWARD_HEADERS_STRATEGY: "framework"
 
       # ── PostgreSQL : base dédiée "accounting" (R2DBC + Liquibase JDBC) ──
@@ -86,17 +89,15 @@ services:
         max-file: "5"
     labels:
       - "traefik.enable=true"
-      # Routage par chemin : un seul domaine accounting.yowyob.com.
-      #   /accounting-api/** -> ce backend (préfixe retiré avant transmission)
-      #   /**                -> réservé au futur front accounting (même domaine)
-      - "traefik.http.routers.accounting-api.rule=Host(`accounting.yowyob.com`) && PathPrefix(`/accounting-api`)"
-      - "traefik.http.routers.accounting-api.entrypoints=websecure"
-      - "traefik.http.routers.accounting-api.tls=true"
-      - "traefik.http.routers.accounting-api.tls.certresolver=letsencrypt"
+      # Un seul domaine par environnement : /api/** -> ce backend, transmis tel quel (les
+      # contrôleurs sont déjà préfixés /api/...), le reste -> le front (règle de priorité 1).
+      # La priorité 100 garantit que /api l'emporte sur la règle du front.
+      - "traefik.http.routers.accounting-api.rule=Host(`${DOMAINE:?}`) && PathPrefix(`/api`)"
       - "traefik.http.routers.accounting-api.priority=100"
-      - "traefik.http.middlewares.accounting-api-strip.stripprefix.prefixes=/accounting-api"
-      - "traefik.http.routers.accounting-api.middlewares=accounting-api-strip"
+      - "traefik.http.routers.accounting-api.entrypoints=websecure"
+      - "traefik.http.routers.accounting-api.tls.certresolver=letsencrypt"
       - "traefik.http.services.accounting-api.loadbalancer.server.port=8081"
+      # Le conteneur est sur deux réseaux : Traefik doit le joindre par le réseau partagé.
       - "traefik.docker.network=yowyob"
     depends_on:
       accounting-redis:

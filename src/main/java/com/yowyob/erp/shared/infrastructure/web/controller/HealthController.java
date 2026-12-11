@@ -33,6 +33,16 @@ public class HealthController {
         return ResponseEntity.ok(ApiResponseWrapper.success(health, "Service opérationnel"));
     }
 
+    /**
+     * Sonde de déploiement du pipeline ({@code SONDE_DEV}) : ouverte sans jeton ni organisation
+     * (cf. SecurityConfig et OrganizationWebFilter) et volontairement muette, elle ne renvoie que
+     * {@code {"status":"UP"}}. Ne rien y ajouter qui divulgue l'état interne.
+     */
+    @GetMapping("/accounting/health")
+    public ResponseEntity<Map<String, String>> accountingHealth() {
+        return ResponseEntity.ok(Map.of("status", "UP"));
+    }
+
     @GetMapping("/info")
     public ResponseEntity<ApiResponseWrapper<Map<String, Object>>> info() {
         Map<String, Object> info = new HashMap<>();

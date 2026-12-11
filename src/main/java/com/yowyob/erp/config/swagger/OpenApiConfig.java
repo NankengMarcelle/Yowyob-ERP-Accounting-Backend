@@ -21,7 +21,12 @@ public class OpenApiConfig {
         @Bean
         public OpenAPI customOpenAPI() {
                 return new OpenAPI()
-                                .addServersItem(new Server().url("https://accounting.yowyob.com/accounting-api")
+                                // Même origine que le front : l'API est servie sous /api du domaine
+                                // de l'environnement (accounting-dev / accounting.yowyob.com) et les
+                                // chemins portent déjà /api — la racine du domaine sert de base.
+                                .addServersItem(new Server().url("/")
+                                                .description("Environnement courant (même origine)"))
+                                .addServersItem(new Server().url("https://accounting.yowyob.com")
                                                 .description("Production Server"))
                                 .addServersItem(new Server().url("http://localhost:8081")
                                                 .description("Local Development Server"))
