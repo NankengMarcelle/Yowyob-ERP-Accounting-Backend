@@ -2,7 +2,7 @@ name: Docker Hub One-Shot Deployment
 
 on:
   push:
-    branches: [HEXAGONAL]
+    branches: [main]
   workflow_dispatch:
 
 jobs:

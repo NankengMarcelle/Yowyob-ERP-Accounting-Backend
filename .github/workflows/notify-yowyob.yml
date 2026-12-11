@@ -1,7 +1,7 @@
 name: Notify yowyob
 on:
   push:
-    branches: [HEXAGONAL]
+    branches: [main]
   workflow_dispatch:
 jobs:
   notify:
