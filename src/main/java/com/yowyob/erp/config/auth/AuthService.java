@@ -22,13 +22,10 @@ import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
 
 /**
  * Service d'authentification qui valide les JWT émis par KSM_Kernel_Layer.
@@ -37,7 +34,7 @@ import java.util.stream.Collectors;
  *  1. Au démarrage, récupère la clé publique RSA du Kernel via GET /.well-known/jwks.json
  *  2. Valide chaque JWT localement (RS256 + expiration + issuer + audience)
  *  3. Extrait les claims : sub (userId), tid (tenantId), oid (organizationId), permissions
- *  4. Pour le login, délègue à POST /api/auth/login du Kernel
+ *  4. La connexion se fait sur le portail YowAuth (voir SsoService), plus ici
  */
 @Service
 @RequiredArgsConstructor
@@ -62,9 +59,6 @@ public class AuthService {
 
     @Value("${auth.jwt.issuer:}")
     private String expectedIssuer;
-
-    @Value("${auth.api.default-tenant-id:}")
-    private String defaultTenantId;
 
     // Identification de l'application cliente backend auprès du Kernel.
     // Le Kernel (notamment en prod) exige X-Client-Id + X-Api-Key sur /api/**.
@@ -215,102 +209,6 @@ public class AuthService {
         }
     }
 
-    // ─── Login (délégué au Kernel — POST /api/auth/login) ────────────────────
-
-    /**
-     * Délègue le login au Kernel via le vrai endpoint /api/auth/login.
-     * Le Kernel retourne un token JWT RS256 + infos utilisateur.
-     */
-    public Mono<AuthController.LoginResponse> loginExternal(String email, String password, String tenantId) {
-        String resolvedTenantId = resolveTenantId(tenantId);
-        log.info("[AUTH] Calling external Kernel login: email={}, tenantId={}, resolvedTenantId={}, authApiUrl={}", email, tenantId, resolvedTenantId, authApiUrl);
-        return webClient
-            .post()
-            .uri(authApiUrl + "/api/auth/login")
-            .header("X-Tenant-Id", resolvedTenantId)
-            .headers(this::addClientCredentials)
-            .bodyValue(Map.of("principal", email, "password", password))
-            .retrieve()
-            .bodyToMono(JsonNode.class)
-            .timeout(Duration.ofMillis(timeout))
-            .map(this::parseKernelLoginResponse)
-            .doOnError(e -> log.error("[AUTH] Erreur login Kernel : {}", e.getMessage()));
-    }
-
-    // ─── Login multi-contexte (multi-tenant / multi-org) ─────────────────────
-    // Le Kernel résout lui-même le ou les tenants d'un principal : le front n'a
-    // donc PAS besoin de connaître le tenant à l'avance (ni de le coder en dur).
-    // Tous ces appels passent par addClientCredentials → les clés Kernel restent
-    // côté serveur, jamais exposées au navigateur.
-
-    /**
-     * Étape 1 (optionnelle) : indique si le compte existe et l'étape suivante.
-     * Délègue à POST /api/auth/identify. Retourne le bloc {@code data} brut.
-     */
-    public Mono<JsonNode> identify(String principal) {
-        return webClient
-            .post()
-            .uri(authApiUrl + "/api/auth/identify")
-            .headers(this::addClientCredentials)
-            .bodyValue(Map.of("principal", principal == null ? "" : principal))
-            .retrieve()
-            .bodyToMono(JsonNode.class)
-            .timeout(Duration.ofMillis(timeout))
-            .map(this::unwrapData)
-            .doOnError(e -> log.error("[AUTH] Erreur identify Kernel : {}", e.getMessage()));
-    }
-
-    /**
-     * Étape 2 : découvre les contextes de connexion (tenants + organisations)
-     * du principal. Délègue à POST /api/auth/discover-contexts. Retourne le bloc
-     * {@code data} brut : {@code {selectionToken, expiresInSeconds, contexts:[...]}}.
-     */
-    public Mono<JsonNode> discoverContexts(String principal, String password) {
-        return webClient
-            .post()
-            .uri(authApiUrl + "/api/auth/discover-contexts")
-            .headers(this::addClientCredentials)
-            .bodyValue(Map.of(
-                "principal", principal == null ? "" : principal,
-                "password", password == null ? "" : password))
-            .retrieve()
-            .bodyToMono(JsonNode.class)
-            .timeout(Duration.ofMillis(timeout))
-            .map(this::unwrapData)
-            .doOnError(e -> log.error("[AUTH] Erreur discover-contexts Kernel : {}", e.getMessage()));
-    }
-
-    /**
-     * Étape 3 : sélectionne un contexte (et éventuellement une organisation) puis
-     * finalise le login. Délègue à POST /api/auth/select-context. Le tenant et
-     * l'organisation retenus sont propagés dans la réponse pour que le front les
-     * stocke en session (X-Tenant-Id / X-Organization-Id).
-     */
-    public Mono<AuthController.LoginResponse> selectContext(String selectionToken, String contextId,
-                                                            String organizationId) {
-        Map<String, Object> body = new HashMap<>();
-        body.put("selectionToken", selectionToken);
-        body.put("contextId", contextId);
-        String org = normalize(organizationId);
-        if (org != null) {
-            body.put("organizationId", org);
-        }
-        return webClient
-            .post()
-            .uri(authApiUrl + "/api/auth/select-context")
-            .headers(this::addClientCredentials)
-            .bodyValue(body)
-            .retrieve()
-            .bodyToMono(JsonNode.class)
-            .timeout(Duration.ofMillis(timeout))
-            .map(this::parseKernelContextualLoginResponse)
-            .doOnError(e -> log.error("[AUTH] Erreur select-context Kernel : {}", e.getMessage()));
-    }
-
-    private JsonNode unwrapData(JsonNode json) {
-        return json != null && json.has("data") ? json.get("data") : json;
-    }
-
     // ─── Récupération du profil utilisateur (GET /api/users/me) ──────────────
 
     /**
@@ -365,81 +263,6 @@ public class AuthService {
     // ─── Parsers de réponses Kernel ───────────────────────────────────────────
 
     /**
-     * Parse la réponse du Kernel au format :
-     * {
-     *   "data": {
-     *     "token": "eyJ...",
-     *     "user": { "id": "...", "email": "...", ... }
-     *   }
-     * }
-     */
-    private AuthController.LoginResponse parseKernelLoginResponse(JsonNode json) {
-        // Le Kernel enveloppe les réponses dans { "data": { ... } }
-        JsonNode data = json.has("data") ? json.get("data") : json;
-        String token = data.path("accessToken").asText(data.path("token").asText(""));
-
-        JsonNode userNode = data.has("user") ? data.get("user") : data;
-
-        var payload = new AuthController.LoginResponse.UserPayload();
-        payload.setId(userNode.path("id").asText());
-        payload.setEmail(userNode.path("email").asText());
-        payload.setFirstName(userNode.path("firstName").asText());
-        payload.setLastName(userNode.path("lastName").asText());
-        payload.setOrganizationId(userNode.path("organizationId").asText(""));
-
-        // Le Kernel renvoie les rôles dans "authorities" (variantes ROLE_/#SCOPE incluses)
-        // et non dans un champ "permissions". On normalise chaque entrée en code de rôle brut
-        // attendu par le frontend : "ROLE_COMPTABLE#TENANT" -> "COMPTABLE" (dédupliqué).
-        JsonNode rolesNode = userNode.has("authorities") ? userNode.path("authorities") : userNode.path("permissions");
-        java.util.Set<String> roleSet = new java.util.LinkedHashSet<>();
-        if (rolesNode.isArray()) {
-            for (JsonNode node : rolesNode) {
-                String code = node.asText("");
-                int hash = code.indexOf('#');
-                if (hash >= 0) {
-                    code = code.substring(0, hash);
-                }
-                if (code.startsWith("ROLE_")) {
-                    code = code.substring("ROLE_".length());
-                }
-                if (!code.isBlank()) {
-                    roleSet.add(code);
-                }
-            }
-        }
-        payload.setRoles(roleSet.toArray(new String[0]));
-
-        var resp = new AuthController.LoginResponse();
-        resp.setToken(token);
-        resp.setUser(payload);
-        return resp;
-    }
-
-    /**
-     * Parse la réponse de {@code /api/auth/select-context} :
-     * {@code data:{ selectedTenantId, selectedOrganizationId, session:{ accessToken, user, ... } }}.
-     * Réutilise {@link #parseKernelLoginResponse} sur la {@code session}, puis complète
-     * avec le tenant et l'organisation effectivement sélectionnés.
-     */
-    private AuthController.LoginResponse parseKernelContextualLoginResponse(JsonNode json) {
-        JsonNode data = unwrapData(json);
-        String selectedTenantId = data.path("selectedTenantId").asText("");
-        String selectedOrganizationId = data.path("selectedOrganizationId").asText("");
-        JsonNode session = data.has("session") ? data.get("session") : data;
-
-        AuthController.LoginResponse resp = parseKernelLoginResponse(session);
-        if (!selectedTenantId.isBlank()) {
-            resp.setTenantId(selectedTenantId);
-        }
-        if (resp.getUser() != null
-                && (resp.getUser().getOrganizationId() == null || resp.getUser().getOrganizationId().isBlank())
-                && !selectedOrganizationId.isBlank()) {
-            resp.getUser().setOrganizationId(selectedOrganizationId);
-        }
-        return resp;
-    }
-
-    /**
      * Ajoute les en-têtes d'identification de l'application cliente backend
      * (X-Client-Id / X-Api-Key) requis par le Kernel sur /api/**.
      * N'ajoute rien si les credentials ne sont pas configurés.
@@ -453,21 +276,6 @@ public class AuthService {
         if (apiKey != null) {
             headers.set("X-Api-Key", apiKey);
         }
-    }
-
-    private String resolveTenantId(String tenantId) {
-        String resolved = normalize(tenantId);
-        if (resolved != null) {
-            log.info("[AUTH] Resolved tenantId from parameter: {}", resolved);
-            return resolved;
-        }
-        resolved = normalize(defaultTenantId);
-        if (resolved != null) {
-            log.info("[AUTH] Resolved tenantId from defaultTenantId: {}", resolved);
-            return resolved;
-        }
-        log.warn("[AUTH] Failed to resolve tenantId: input tenantId={}, defaultTenantId={}", tenantId, defaultTenantId);
-        throw new IllegalArgumentException("tenantId is required for Kernel login");
     }
 
     private UserInfo parseUserInfo(JsonNode json) {
