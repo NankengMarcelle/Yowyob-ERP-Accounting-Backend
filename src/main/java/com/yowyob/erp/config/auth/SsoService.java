@@ -54,7 +54,7 @@ public class SsoService {
             @Value("${auth.api.url}") String kernelBaseUrl,
             @Value("${kernel.client.id:}") String clientId,
             @Value("${kernel.client.secret:}") String clientSecret,
-            @Value("${auth.sso.authorization-endpoint:https://auth.yowyob.com/authorize}") String authorizationEndpoint,
+            @Value("${auth.sso.authorization-endpoint:}") String authorizationEndpoint,
             @Value("${auth.api.timeout:5000}") int timeoutMs) {
         this.webClient = webClient;
         this.kernelBaseUrl = kernelBaseUrl.replaceAll("/+$", "");
@@ -64,8 +64,19 @@ public class SsoService {
         this.timeout = Duration.ofMillis(timeoutMs);
     }
 
-    /** Ce dont le front a besoin pour construire la redirection vers le portail. Rien de secret. */
+    /**
+     * Ce dont le front a besoin pour construire la redirection vers le portail. Rien de secret.
+     * L'adresse du portail n'est jamais écrite dans le code : elle vient de la configuration
+     * ({@code AUTH_SSO_AUTHORIZATION_ENDPOINT}).
+     *
+     * @throws SsoException {@code sso_not_configured} si l'adresse du portail ou l'identifiant
+     *         client manque dans la configuration du serveur
+     */
     public SsoConfig config() {
+        if (authorizationEndpoint.isEmpty() || clientId.isEmpty()) {
+            throw new SsoException(503, "sso_not_configured",
+                    "La connexion Yowyob n'est pas configurée sur ce serveur. Contactez l'administrateur.");
+        }
         return new SsoConfig(authorizationEndpoint, clientId, "ACCOUNTING");
     }
 

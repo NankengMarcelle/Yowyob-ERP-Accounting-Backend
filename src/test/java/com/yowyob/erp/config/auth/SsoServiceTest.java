@@ -165,6 +165,16 @@ class SsoServiceTest {
     }
 
     @Test
+    void sansAdresseDePortailConfigureeLaConfigurationEstRefusee() {
+        SsoService service = new SsoService(new FakeKernel().client(HttpStatus.OK, "{}"), KERNEL,
+                "accounting-backend", "s3cret", "", 5000);
+
+        SsoService.SsoException error = assertThrows(SsoService.SsoException.class, service::config);
+        assertEquals("sso_not_configured", error.error());
+        assertEquals(503, error.status());
+    }
+
+    @Test
     void laConfigurationPubliqueNeContientPasLeSecret() {
         SsoService.SsoConfig config = service(new FakeKernel().client(HttpStatus.OK, "{}"),
                 "accounting-backend", "s3cret").config();

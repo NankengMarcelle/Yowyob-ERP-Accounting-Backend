@@ -37,8 +37,12 @@ public class SsoController {
 
     /** Adresse de la page d'autorisation du portail et identifiant client à lui présenter. */
     @GetMapping("/config")
-    public SsoService.SsoConfig config() {
-        return ssoService.config();
+    public ResponseEntity<Object> config() {
+        try {
+            return ResponseEntity.ok(ssoService.config());
+        } catch (SsoService.SsoException e) {
+            return error(e.status(), e.error(), e.getMessage());
+        }
     }
 
     /** Échange le code du portail contre les jetons de l'utilisateur. Jamais mis en cache. */

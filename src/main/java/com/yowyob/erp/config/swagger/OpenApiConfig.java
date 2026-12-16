@@ -24,12 +24,10 @@ public class OpenApiConfig {
                                 // Même origine que le front : l'API est servie sous /api du domaine
                                 // de l'environnement (accounting-dev / accounting.yowyob.com) et les
                                 // chemins portent déjà /api — la racine du domaine sert de base.
+                                // Aucune adresse d'environnement écrite en dur : Swagger appelle
+                                // l'API sur le domaine où il est ouvert (dev, prod ou local).
                                 .addServersItem(new Server().url("/")
                                                 .description("Environnement courant (même origine)"))
-                                .addServersItem(new Server().url("https://accounting.yowyob.com")
-                                                .description("Production Server"))
-                                .addServersItem(new Server().url("http://localhost:8081")
-                                                .description("Local Development Server"))
                                 .info(new Info()
                                                 .title("Yowyob ERP - Accounting API")
                                                 .description("REST API for OHADA compliant accounting module")
