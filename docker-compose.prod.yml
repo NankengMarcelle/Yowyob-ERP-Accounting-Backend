@@ -57,14 +57,14 @@ services:
       # ── OCR factures : lib native Tesseract absente de l'image -> coupé ──
       INVOICE_OCR_ENABLED: "false"
 
-      # ── Auth : validée contre kernel-core (client dédié accounting-backend) ──
+      # ── Auth : validée contre kernel-core (client de DevStarter, lu dans .env) ──
       AUTH_API_URL: "http://kernel-core-kernel-layer-1:8080"
       AUTH_API_HEALTH_URL: "http://kernel-core-kernel-layer-1:8081/actuator/health/readiness"
       AUTH_API_TIMEOUT: "20000"
       AUTH_API_RETRIES: "3"
       AUTH_JWT_ISSUER: "kernel-core"
       AUTH_MOCK_ENABLED: "false"
-      KERNEL_CLIENT_ID: "accounting-backend"
+      KERNEL_CLIENT_ID: "${ACCOUNTING_KERNEL_CLIENT_ID:-accounting-backend}"
       KERNEL_CLIENT_SECRET: "${ACCOUNTING_KERNEL_CLIENT_SECRET:?ACCOUNTING_KERNEL_CLIENT_SECRET requis dans .env}"
       KERNEL_TENANT_ID: "${ACCOUNTING_TENANT_ID:-11111111-1111-1111-1111-111111111111}"
 
