@@ -17,6 +17,7 @@ import reactor.core.publisher.Mono;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 
 /**
@@ -49,6 +50,11 @@ public class SsoService {
     private final String authorizationEndpoint;
     private final Duration timeout;
 
+    /** Durée pendant laquelle l'adresse lue dans le document de découverte du Kernel est réutilisée. */
+    static final Duration DISCOVERY_TTL = Duration.ofHours(1);
+    private volatile String discoveredEndpoint;
+    private volatile Instant discoveredAt = Instant.EPOCH;
+
     public SsoService(
             @Qualifier("genericWebClient") WebClient webClient,
             @Value("${auth.api.url}") String kernelBaseUrl,
@@ -66,18 +72,70 @@ public class SsoService {
 
     /**
      * Ce dont le front a besoin pour construire la redirection vers le portail. Rien de secret.
-     * L'adresse du portail n'est jamais écrite dans le code : elle vient de la configuration
-     * ({@code AUTH_SSO_AUTHORIZATION_ENDPOINT}).
      *
-     * @throws SsoException {@code sso_not_configured} si l'adresse du portail ou l'identifiant
-     *         client manque dans la configuration du serveur
+     * <p>L'adresse du portail n'est jamais écrite dans le code. Par ordre de priorité :</p>
+     * <ol>
+     *   <li>{@code AUTH_SSO_AUTHORIZATION_ENDPOINT}, si le serveur la fixe (forçage) ;</li>
+     *   <li>sinon le document de découverte OpenID du Kernel auquel ce backend est branché
+     *       ({@code GET /.well-known/openid-configuration}, champ {@code authorization_endpoint}).
+     *       Le portail est ainsi toujours celui du même environnement que le Kernel :
+     *       {@code auth-dev} pour le Kernel de dev, {@code auth} pour celui de production.</li>
+     * </ol>
+     *
+     * @return une erreur {@code sso_not_configured} (503) si l'identifiant client manque ou si
+     *         aucune adresse de portail n'a pu être obtenue
      */
-    public SsoConfig config() {
-        if (authorizationEndpoint.isEmpty() || clientId.isEmpty()) {
-            throw new SsoException(503, "sso_not_configured",
-                    "La connexion Yowyob n'est pas configurée sur ce serveur. Contactez l'administrateur.");
+    public Mono<SsoConfig> config() {
+        if (clientId.isEmpty()) {
+            return Mono.error(notConfigured());
         }
-        return new SsoConfig(authorizationEndpoint, clientId, "ACCOUNTING");
+        return authorizationEndpoint()
+                .map(endpoint -> new SsoConfig(endpoint, clientId, "ACCOUNTING"));
+    }
+
+    private Mono<String> authorizationEndpoint() {
+        if (!authorizationEndpoint.isEmpty()) {
+            return Mono.just(authorizationEndpoint);
+        }
+        String cached = discoveredEndpoint;
+        if (cached != null && Instant.now().isBefore(discoveredAt.plus(DISCOVERY_TTL))) {
+            return Mono.just(cached);
+        }
+        return webClient.get()
+                .uri(kernelBaseUrl + "/.well-known/openid-configuration")
+                .accept(MediaType.APPLICATION_JSON)
+                .retrieve()
+                .bodyToMono(JsonNode.class)
+                .timeout(timeout)
+                .map(SsoService::readAuthorizationEndpoint)
+                .doOnNext(endpoint -> {
+                    discoveredEndpoint = endpoint;
+                    discoveredAt = Instant.now();
+                })
+                .onErrorMap(e -> !(e instanceof SsoException), e -> {
+                    log.warn("[SSO] Document de découverte du Kernel illisible ({}) : {}",
+                            kernelBaseUrl, e.toString());
+                    return notConfigured();
+                })
+                // Kernel injoignable un instant : on garde la dernière adresse connue, s'il y en a une.
+                .onErrorResume(SsoException.class, e -> discoveredEndpoint != null
+                        ? Mono.just(discoveredEndpoint) : Mono.error(e));
+    }
+
+    /** Lit {@code authorization_endpoint} et refuse tout ce qui n'est pas une adresse https (ou localhost). */
+    static String readAuthorizationEndpoint(JsonNode json) {
+        String endpoint = text(json, "authorization_endpoint");
+        if (endpoint == null
+                || !(endpoint.startsWith("https://") || endpoint.startsWith("http://localhost"))) {
+            log.warn("[SSO] Le Kernel ne publie pas d'adresse de portail utilisable : {}", endpoint);
+            throw notConfigured();
+        }
+        return endpoint.trim();
+    }
+
+    private static SsoException notConfigured() {
+        return new SsoException(503, "sso_not_configured",
+                "La connexion Yowyob n'est pas configurée sur ce serveur. Contactez l'administrateur.");
     }
 
     /**

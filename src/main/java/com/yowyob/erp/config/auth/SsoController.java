@@ -37,12 +37,11 @@ public class SsoController {
 
     /** Adresse de la page d'autorisation du portail et identifiant client à lui présenter. */
     @GetMapping("/config")
-    public ResponseEntity<Object> config() {
-        try {
-            return ResponseEntity.ok(ssoService.config());
-        } catch (SsoService.SsoException e) {
-            return error(e.status(), e.error(), e.getMessage());
-        }
+    public Mono<ResponseEntity<Object>> config() {
+        return ssoService.config()
+                .map(config -> ResponseEntity.ok().body((Object) config))
+                .onErrorResume(SsoService.SsoException.class,
+                        e -> Mono.just(error(e.status(), e.error(), e.getMessage())));
     }
 
     /** Échange le code du portail contre les jetons de l'utilisateur. Jamais mis en cache. */

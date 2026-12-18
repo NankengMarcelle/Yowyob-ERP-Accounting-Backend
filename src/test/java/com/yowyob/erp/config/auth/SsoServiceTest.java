@@ -165,19 +165,71 @@ class SsoServiceTest {
     }
 
     @Test
-    void sansAdresseDePortailConfigureeLaConfigurationEstRefusee() {
-        SsoService service = new SsoService(new FakeKernel().client(HttpStatus.OK, "{}"), KERNEL,
-                "accounting-backend", "s3cret", "", 5000);
+    void sansAdresseFixeeLePortailEstLuDansLaDecouverteDuKernel() {
+        FakeKernel kernel = new FakeKernel();
+        SsoService service = new SsoService(kernel.client(HttpStatus.OK, """
+                {"issuer":"kernel-core","authorization_endpoint":"https://auth-dev.yowyob.com/authorize",
+                 "token_endpoint":"https://kernel-core-dev.yowyob.com/oauth2/token"}"""),
+                KERNEL, "accounting-backend-9b602123", "s3cret", "", 5000);
 
-        SsoService.SsoException error = assertThrows(SsoService.SsoException.class, service::config);
-        assertEquals("sso_not_configured", error.error());
-        assertEquals(503, error.status());
+        SsoService.SsoConfig config = service.config().block();
+
+        assertEquals("https://auth-dev.yowyob.com/authorize", config.authorizationEndpoint());
+        assertEquals("accounting-backend-9b602123", config.clientId());
+        assertEquals(HttpMethod.GET, kernel.request.get().method());
+        assertEquals("http://kernel:8080/.well-known/openid-configuration", kernel.request.get().url().toString());
+    }
+
+    @Test
+    void ladresseDecouverteEstMiseEnCache() {
+        FakeKernel kernel = new FakeKernel();
+        SsoService service = new SsoService(kernel.client(HttpStatus.OK,
+                "{\"authorization_endpoint\":\"https://auth-dev.yowyob.com/authorize\"}"),
+                KERNEL, "accounting-backend", "s3cret", "", 5000);
+
+        service.config().block();
+        kernel.request.set(null);
+        service.config().block();
+
+        assertNull(kernel.request.get(), "le Kernel ne doit pas être rappelé avant l'expiration du cache");
+    }
+
+    @Test
+    void uneAdresseFixeeDansLaConfigurationPasseAvantLaDecouverte() {
+        FakeKernel kernel = new FakeKernel();
+        SsoService service = new SsoService(kernel.client(HttpStatus.OK, "{}"),
+                KERNEL, "accounting-backend", "s3cret", "https://auth.yowyob.com/authorize", 5000);
+
+        assertEquals("https://auth.yowyob.com/authorize", service.config().block().authorizationEndpoint());
+        assertNull(kernel.request.get(), "aucune découverte quand l'adresse est fixée");
+    }
+
+    @Test
+    void sansDecouverteUtilisableLaConfigurationEstRefusee() {
+        for (String reponse : new String[]{"{}", "{\"authorization_endpoint\":\"javascript:alert(1)\"}"}) {
+            SsoService service = new SsoService(new FakeKernel().client(HttpStatus.OK, reponse), KERNEL,
+                    "accounting-backend", "s3cret", "", 5000);
+            SsoService.SsoException error = assertThrows(SsoService.SsoException.class, () -> service.config().block());
+            assertEquals("sso_not_configured", error.error());
+            assertEquals(503, error.status());
+        }
+        SsoService injoignable = new SsoService(new FakeKernel().client(HttpStatus.BAD_GATEWAY, "{}"), KERNEL,
+                "accounting-backend", "s3cret", "", 5000);
+        assertEquals(503, assertThrows(SsoService.SsoException.class, () -> injoignable.config().block()).status());
+    }
+
+    @Test
+    void sansIdentifiantClientLaConfigurationEstRefusee() {
+        SsoService service = new SsoService(new FakeKernel().client(HttpStatus.OK, "{}"), KERNEL,
+                "", "s3cret", "https://auth.yowyob.com/authorize", 5000);
+        assertEquals("sso_not_configured",
+                assertThrows(SsoService.SsoException.class, () -> service.config().block()).error());
     }
 
     @Test
     void laConfigurationPubliqueNeContientPasLeSecret() {
         SsoService.SsoConfig config = service(new FakeKernel().client(HttpStatus.OK, "{}"),
-                "accounting-backend", "s3cret").config();
+                "accounting-backend", "s3cret").config().block();
 
         assertEquals("https://auth.yowyob.com/authorize", config.authorizationEndpoint());
         assertEquals("accounting-backend", config.clientId());
