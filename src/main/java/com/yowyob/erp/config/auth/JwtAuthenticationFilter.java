@@ -104,8 +104,13 @@ public class JwtAuthenticationFilter implements WebFilter {
         // et des entrées déjà préfixées (ex. ROLE_OWNER, ROLE_ORGANIZATION_ADMIN). On ne préfixe
         // `ROLE_` QUE si l'entrée ne l'est pas déjà — sinon `ROLE_OWNER` deviendrait `ROLE_ROLE_OWNER`
         // et `hasRole('OWNER')` ne matcherait jamais.
+        // Une entrée peut aussi porter sa portée en suffixe (ex. COMPTABLE#ORGANIZATION:<id>) :
+        // on la retire, sinon `hasRole('COMPTABLE')` ne la reconnaîtrait pas.
         List<SimpleGrantedAuthority> authorities = Arrays.stream(authResponse.getRoles())
+                .map(role -> role.split("#", 2)[0].trim())
+                .filter(role -> !role.isEmpty())
                 .map(role -> new SimpleGrantedAuthority(role.startsWith("ROLE_") ? role : "ROLE_" + role))
+                .distinct()
                 .collect(Collectors.toList());
 
         return new UsernamePasswordAuthenticationToken(authResponse.getUserId(), null, authorities);

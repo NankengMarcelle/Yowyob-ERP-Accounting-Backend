@@ -9,9 +9,12 @@ package com.yowyob.erp.config.auth;
  *   <li><b>AIDE_COMPTABLE</b>       : lecture + saisie de brouillons</li>
  *   <li><b>COMPTABLE</b>            : + gestion comptes/journaux/taxes + validation</li>
  *   <li><b>RESPONSABLE_COMPTABLE</b>: accès intégral au module (clôtures, paramètres, périodes)</li>
- *   <li><b>ADMIN / OWNER / ORGANIZATION_ADMIN</b> : super-utilisateurs — toujours autorisés
- *       (OWNER = ADMIN : le propriétaire/admin d'org pilote la compta sans rôle comptable dédié)</li>
  * </ul>
+ *
+ * <p>Décision du 17/12/2026 : le propriétaire ou l'administrateur d'organisation (OWNER,
+ * ORGANIZATION_ADMIN) n'a plus d'accès automatique ; il lui faut l'un des trois rôles comptables.
+ * Seules les opérations techniques restent à l'administrateur de la plateforme (ADMIN).
+ * La matrice complète, appliquée à chaque route, est dans {@link AccountingAccessRules}.</p>
  *
  * <p>Rappel chaîne d'auth : le claim JWT {@code permissions} du Kernel contient la chaîne
  * brute (ex. {@code COMPTABLE}) ; {@code JwtAuthenticationFilter} préfixe {@code ROLE_} →
@@ -22,28 +25,21 @@ public final class AccountingAuthorities {
     private AccountingAuthorities() {
     }
 
-    /**
-     * Rôles « super-utilisateur » toujours autorisés sur la compta : administrateur transverse,
-     * ainsi que le propriétaire d'organisation et l'administrateur d'organisation (OWNER = ADMIN).
-     * Ils accèdent au module sans qu'on ait à leur assigner un rôle comptable dédié.
-     */
-    private static final String ADMINS = "'ADMIN','OWNER','ORGANIZATION_ADMIN'";
-
     /** Lecture / consultation — tous les rôles comptables. */
     public static final String READ =
-            "hasAnyRole(" + ADMINS + ",'RESPONSABLE_COMPTABLE','COMPTABLE','AIDE_COMPTABLE')";
+            "hasAnyRole('RESPONSABLE_COMPTABLE','COMPTABLE','AIDE_COMPTABLE')";
 
     /** Saisie de brouillons (pièces en attente) — inclut l'aide-comptable. */
     public static final String DRAFT = READ;
 
     /** Gestion comptable (comptes, journaux, taxes, validation) — comptable et au-dessus. */
     public static final String MANAGE =
-            "hasAnyRole(" + ADMINS + ",'RESPONSABLE_COMPTABLE','COMPTABLE')";
+            "hasAnyRole('RESPONSABLE_COMPTABLE','COMPTABLE')";
 
-    /** Opérations sensibles (clôtures, paramètres, verrouillage de période) — responsable et au-dessus. */
+    /** Opérations sensibles (clôtures, paramètres, verrouillage de période) — responsable comptable. */
     public static final String SUPERVISE =
-            "hasAnyRole(" + ADMINS + ",'RESPONSABLE_COMPTABLE')";
+            "hasRole('RESPONSABLE_COMPTABLE')";
 
-    /** Opérations purement techniques (synchronisation, purge de cache) — administrateur (et owner) uniquement. */
-    public static final String ADMIN_ONLY = "hasAnyRole(" + ADMINS + ")";
+    /** Opérations purement techniques (synchronisation, purge de cache) — administrateur de la plateforme. */
+    public static final String ADMIN_ONLY = "hasRole('ADMIN')";
 }

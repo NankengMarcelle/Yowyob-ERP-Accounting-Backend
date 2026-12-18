@@ -188,7 +188,7 @@ public class BrouillardComptableController {
 
     @PutMapping("/{id}")
     @Operation(summary = "Update an editable draft (amounts, VAT, journal…) before validation")
-    @PreAuthorize(AccountingAuthorities.MANAGE)
+    @PreAuthorize(AccountingAuthorities.DRAFT)
     public Mono<ResponseEntity<ApiResponseWrapper<BrouillardComptableDto>>> updateBrouillard(
             @PathVariable UUID id,
             @RequestBody BrouillardComptableDto update) {
@@ -271,7 +271,7 @@ public class BrouillardComptableController {
 
     @DeleteMapping("/{id}")
     @Operation(summary = "Delete a draft entry")
-    @PreAuthorize(AccountingAuthorities.MANAGE)
+    @PreAuthorize(AccountingAuthorities.DRAFT)
     public Mono<ResponseEntity<Void>> deleteBrouillard(@PathVariable UUID id) {
         return brouillardService.deleteBrouillard(id)
                 .then(Mono.just(ResponseEntity.noContent().build()));

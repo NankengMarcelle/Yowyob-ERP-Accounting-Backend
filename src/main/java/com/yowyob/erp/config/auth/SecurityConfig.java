@@ -58,7 +58,8 @@ public class SecurityConfig {
                 // browser shows a native Basic-auth popup on protected endpoints.
                 .exceptionHandling(spec -> spec.authenticationEntryPoint(
                         new HttpStatusServerEntryPoint(HttpStatus.UNAUTHORIZED)))
-                .authorizeExchange(exchanges -> exchanges
+                .authorizeExchange(exchanges -> {
+                    exchanges
                         // Preflight CORS must succeed before JWT-protected routes
                         .pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         // Kernel reverse-proxy (BFF): le backend injecte X-Client-Id/X-Api-Key et
@@ -82,12 +83,15 @@ public class SecurityConfig {
                                 "/favicon.ico")
                         .permitAll()
                         .pathMatchers("/api/admin/**").hasRole("ADMIN")
-                        .pathMatchers("/api/business/**").hasAnyRole("BusinessActor", "SuperAdmin")
-                        // Enforce authentication on all accounting endpoints (enables roles and method-level @PreAuthorize)
-                        .pathMatchers("/api/accounting/**").authenticated()
+                        .pathMatchers("/api/business/**").hasAnyRole("BusinessActor", "SuperAdmin");
+                    // Matrice des droits comptables : rôle vérifié sur chaque route comptable,
+                    // /api/debug réservé à l'administrateur (cf. AccountingAccessRules).
+                    AccountingAccessRules.appliquer(exchanges);
+                    exchanges
                         .pathMatchers("/api/common/attachments/**").permitAll()
                         .pathMatchers("/api/**").authenticated()
-                        .anyExchange().permitAll())
+                        .anyExchange().permitAll();
+                })
                 .addFilterAt(jwtAuthenticationFilter, SecurityWebFiltersOrder.AUTHENTICATION)
                 .build();
     }
