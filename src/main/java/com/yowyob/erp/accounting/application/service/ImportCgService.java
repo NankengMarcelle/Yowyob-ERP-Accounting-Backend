@@ -46,13 +46,13 @@ public class ImportCgService {
                 UUID orgId = ctx.getT1();
                 String user = ctx.getT2();
 
-                return Mono.zip(
+                return periodeRepo.alignerSurPeriodesComptables(orgId).then(Mono.defer(() -> Mono.zip(
                     resolveDateRange(orgId, req),
                     resolveJournalCharges(orgId),
                     resolveDefaultCentre(orgId),
                     loadComptesAnalytiques(orgId),
                     countExistingImports(orgId)
-                ).flatMap(tuple -> {
+                ))).flatMap(tuple -> {
                     DateRange range = tuple.getT1();
                     JournalAnalytique journal = tuple.getT2();
                     AxeAnalytique centre = tuple.getT3();
@@ -156,7 +156,7 @@ public class ImportCgService {
                         + " (compte " + line.noCompte() + ")."));
             }
 
-            UUID natureChargeId = resolveNatureChargeId(comptesAnalytiques, line.noCompte());
+            UUID natureChargeId = resolveNatureChargeId(comptesAnalytiques, line.compteId(), line.noCompte());
             LocalDate dateEffet = line.dateEcriture() != null ? line.dateEcriture() : LocalDate.now();
             int year = dateEffet.getYear();
             String numeroPiece = ImportCgHelper.generateNumeroPiece(year, seq);
@@ -208,6 +208,7 @@ public class ImportCgService {
                    de.ecriture_id,
                    de.libelle AS detail_libelle,
                    de.montant_debit,
+                   c.id AS compte_id,
                    c.no_compte,
                    ec.libelle AS ecriture_libelle,
                    ec.date_ecriture
@@ -231,6 +232,7 @@ public class ImportCgService {
                 row.get("ecriture_id", UUID.class),
                 row.get("detail_libelle", String.class),
                 row.get("montant_debit", BigDecimal.class),
+                row.get("compte_id", UUID.class),
                 row.get("no_compte", String.class),
                 row.get("ecriture_libelle", String.class),
                 row.get("date_ecriture", LocalDate.class)
@@ -311,26 +313,26 @@ public class ImportCgService {
             .filter(p -> !date.isBefore(p.getDateDebut()) && !date.isAfter(p.getDateFin()))
             .map(PeriodeAnalytique::getId)
             .findFirst()
-            .orElse(periodes.get(0).getId());
+            .orElse(null);
     }
 
-    private UUID resolveNatureChargeId(List<CompteAnalytique> comptes, String noCompte) {
-        if (noCompte == null) {
-            return comptes.isEmpty() ? null : comptes.get(0).getId();
-        }
-        Optional<CompteAnalytique> exact = comptes.stream()
-            .filter(c -> noCompte.equals(c.getCode()))
+    /**
+     * Compte analytique de la charge : celui relié au compte général, sinon celui de même numéro, sinon
+     * le plus précis dont le numéro préfixe le compte. {@code null} quand aucun ne correspond : l'écriture
+     * reste visible « nature non reliée » au lieu d'être rangée au hasard.
+     */
+    private UUID resolveNatureChargeId(List<CompteAnalytique> comptes, UUID compteId, String noCompte) {
+        Optional<CompteAnalytique> relie = comptes.stream()
+            .filter(c -> compteId != null && compteId.equals(c.getCompteGeneralId()))
             .findFirst();
-        if (exact.isPresent()) {
-            return exact.get().getId();
+        if (relie.isPresent() || noCompte == null) {
+            return relie.map(CompteAnalytique::getId).orElse(null);
         }
-        Optional<CompteAnalytique> prefix = comptes.stream()
-            .filter(c -> c.getCode() != null && noCompte.startsWith(c.getCode()))
-            .max(Comparator.comparingInt(c -> c.getCode().length()));
-        if (prefix.isPresent()) {
-            return prefix.get().getId();
-        }
-        return comptes.isEmpty() ? null : comptes.get(0).getId();
+        return comptes.stream()
+            .filter(c -> c.getCode() != null && !c.getCode().isBlank() && noCompte.startsWith(c.getCode()))
+            .max(Comparator.comparingInt(c -> c.getCode().length()))
+            .map(CompteAnalytique::getId)
+            .orElse(null);
     }
 
     private record DateRange(LocalDate start, LocalDate end) {}
@@ -340,6 +342,7 @@ public class ImportCgService {
         UUID ecritureId,
         String detailLibelle,
         BigDecimal montantDebit,
+        UUID compteId,
         String noCompte,
         String ecritureLibelle,
         LocalDate dateEcriture

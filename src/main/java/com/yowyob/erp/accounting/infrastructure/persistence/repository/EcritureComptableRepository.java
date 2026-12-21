@@ -71,6 +71,9 @@ public interface EcritureComptableRepository extends R2dbcRepository<EcritureCom
                   @Param("organization_id") UUID organization_id,
                   @Param("periode_id") UUID periode_id);
 
+      @Query("SELECT COUNT(*) FROM ecritures_comptables WHERE organization_id = :organization_id")
+      Mono<Long> countAllByOrganizationId(@Param("organization_id") UUID organization_id);
+
       @Query("DELETE FROM ecritures_comptables WHERE organization_id = :organization_id")
       Mono<Void> deleteAllByOrganizationId(@Param("organization_id") UUID organization_id);
 }

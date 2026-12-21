@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.15.xsd">
+
+    <!--
+        Les états analytiques (coûts partiels, écarts, résultat par produit) estimaient ces montants
+        par des coefficients fixes. Ils sont désormais saisis. Colonnes facultatives : les lignes
+        existantes restent valides et s'affichent « non renseigné ».
+    -->
+    <changeSet id="040-couts-produits-donnees-reelles" author="yowyob">
+        <addColumn tableName="couts_produits">
+            <column name="cout_main_oeuvre" type="NUMERIC(18,2)"/>
+            <column name="chiffre_affaires" type="NUMERIC(18,2)"/>
+            <column name="charges_variables" type="NUMERIC(18,2)"/>
+            <column name="charges_fixes_specifiques" type="NUMERIC(18,2)"/>
+            <column name="quantite_prevue" type="NUMERIC(18,4)"/>
+            <column name="quantite_reelle" type="NUMERIC(18,4)"/>
+        </addColumn>
+    </changeSet>
+</databaseChangeLog>

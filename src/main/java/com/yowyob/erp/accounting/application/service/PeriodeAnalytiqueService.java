@@ -87,17 +87,20 @@ public class PeriodeAnalytiqueService {
 
     public Flux<PeriodeAnalytiqueDto> getAll() {
         return ReactiveOrganizationContext.getOrganizationId()
-            .flatMapMany(orgId -> repository.findByOrganizationId(orgId).map(this::mapToDto));
+            .flatMapMany(orgId -> repository.alignerSurPeriodesComptables(orgId)
+                .thenMany(repository.findByOrganizationId(orgId)).map(this::mapToDto));
     }
 
     public Flux<PeriodeAnalytiqueDto> getByStatut(String statut) {
         return ReactiveOrganizationContext.getOrganizationId()
-            .flatMapMany(orgId -> repository.findByOrganizationIdAndStatut(orgId, statut).map(this::mapToDto));
+            .flatMapMany(orgId -> repository.alignerSurPeriodesComptables(orgId)
+                .thenMany(repository.findByOrganizationIdAndStatut(orgId, statut)).map(this::mapToDto));
     }
 
     public Flux<PeriodeAnalytiqueDto> getByExercice(UUID exerciceId) {
         return ReactiveOrganizationContext.getOrganizationId()
-            .flatMapMany(orgId -> repository.findByOrganizationIdAndExerciceId(orgId, exerciceId).map(this::mapToDto));
+            .flatMapMany(orgId -> repository.alignerSurPeriodesComptables(orgId)
+                .thenMany(repository.findByOrganizationIdAndExerciceId(orgId, exerciceId)).map(this::mapToDto));
     }
 
     private PeriodeAnalytiqueDto mapToDto(PeriodeAnalytique entity) {

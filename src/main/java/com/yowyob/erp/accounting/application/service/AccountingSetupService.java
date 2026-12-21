@@ -51,7 +51,7 @@ public class AccountingSetupService {
     private final OperationComptableRepository operationRepository;
 
     /** Standard OHADA journals: {code, libellé, type}. */
-    private static final List<String[]> STANDARD_JOURNALS = List.of(
+    static final List<String[]> STANDARD_JOURNALS = List.of(
             new String[] { "AN", "Journal des Achats", AppConstants.JournalTypes.PURCHASES },
             new String[] { "VE", "Journal des Ventes", AppConstants.JournalTypes.SALES },
             new String[] { "CA", "Journal de Caisse", AppConstants.JournalTypes.CASH },
@@ -200,7 +200,7 @@ public class AccountingSetupService {
                 .switchIfEmpty(Mono.defer(() -> exerciceRepository.save(buildExercice(organizationId, year, user))));
     }
 
-    private JournalComptable buildJournal(UUID organizationId, String code, String libelle, String type, String user) {
+    static JournalComptable buildJournal(UUID organizationId, String code, String libelle, String type, String user) {
         log.info("Creating journal {} - {} for organization {}", code, libelle, organizationId);
         return JournalComptable.builder()
                 .id(UUID.randomUUID())
@@ -217,7 +217,7 @@ public class AccountingSetupService {
                 .build();
     }
 
-    private ExerciceComptable buildExercice(UUID organizationId, int year, String user) {
+    static ExerciceComptable buildExercice(UUID organizationId, int year, String user) {
         log.info("Creating fiscal year {} for organization {}", year, organizationId);
         return ExerciceComptable.builder()
                 .organizationId(organizationId)
@@ -233,7 +233,7 @@ public class AccountingSetupService {
                 .build();
     }
 
-    private PeriodeComptable buildPeriode(UUID organizationId, UUID exerciceId, int year, int month, String user,
+    static PeriodeComptable buildPeriode(UUID organizationId, UUID exerciceId, int year, int month, String user,
             LocalDate today) {
         LocalDate start = LocalDate.of(year, month, 1);
         LocalDate end = start.withDayOfMonth(start.lengthOfMonth());
@@ -257,7 +257,7 @@ public class AccountingSetupService {
      * Une seule période peut être ouverte à la fois : celle qui contient la date du jour
      * lorsque l'exercice est en cours. Les autres (passées, futures ou hors exercice) sont clôturées.
      */
-    private boolean isActivePeriod(LocalDate start, LocalDate end, int exerciceYear, LocalDate today) {
+    private static boolean isActivePeriod(LocalDate start, LocalDate end, int exerciceYear, LocalDate today) {
         LocalDate yearStart = LocalDate.of(exerciceYear, 1, 1);
         LocalDate yearEnd = LocalDate.of(exerciceYear, 12, 31);
         if (today.isBefore(yearStart) || today.isAfter(yearEnd)) {

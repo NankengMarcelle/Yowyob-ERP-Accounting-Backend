@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.15.xsd">
+
+    <!--
+        Les périodes analytiques avaient leurs propres identifiants alors que tous les écrans et les
+        calculs désignent une période par celui de la période comptable. Une écriture analytique ne
+        pouvait donc ni être saisie, ni être retrouvée dans la concordance. Chaque période
+        analytique reprend désormais l'identifiant de la période comptable de mêmes dates ; les
+        écritures déjà enregistrées suivent.
+    -->
+    <changeSet id="041-aligner-periodes-analytiques" author="yowyob">
+        <sql>
+            INSERT INTO periodes_analytiques
+                (id, organization_id, exercice_id, code, libelle, date_debut, date_fin, statut, created_by)
+            SELECT DISTINCT ON (pc.id)
+                   pc.id, pc.organization_id, pc.exercice_id, LEFT(pc.code, 20),
+                   COALESCE(pa.libelle, LEFT(pc.code, 100)), pc.date_debut, pc.date_fin,
+                   COALESCE(pa.statut, CASE WHEN pc.cloturee THEN 'CLOTUREE' ELSE 'OUVERTE' END), 'system'
+            FROM periodes_comptables pc
+            LEFT JOIN periodes_analytiques pa
+                   ON pa.organization_id = pc.organization_id
+                  AND pa.date_debut = pc.date_debut
+                  AND pa.date_fin = pc.date_fin
+            WHERE pc.organization_id IS NOT NULL
+            ORDER BY pc.id, pa.created_at DESC NULLS LAST
+            ON CONFLICT (id) DO NOTHING;
+        </sql>
+        <sql>
+            UPDATE ecritures_analytiques e
+            SET periode_id = pc.id
+            FROM periodes_analytiques pa
+            JOIN periodes_comptables pc
+              ON pc.organization_id = pa.organization_id
+             AND pc.date_debut = pa.date_debut
+             AND pc.date_fin = pa.date_fin
+            WHERE e.periode_id = pa.id
+              AND NOT EXISTS (SELECT 1 FROM periodes_comptables deja WHERE deja.id = pa.id);
+        </sql>
+        <sql>
+            DELETE FROM periodes_analytiques pa
+            WHERE NOT EXISTS (SELECT 1 FROM periodes_comptables deja WHERE deja.id = pa.id)
+              AND NOT EXISTS (SELECT 1 FROM ecritures_analytiques e WHERE e.periode_id = pa.id)
+              AND EXISTS (
+                  SELECT 1 FROM periodes_comptables pc
+                  WHERE pc.organization_id = pa.organization_id
+                    AND pc.date_debut = pa.date_debut
+                    AND pc.date_fin = pa.date_fin);
+        </sql>
+        <rollback/>
+    </changeSet>
+</databaseChangeLog>

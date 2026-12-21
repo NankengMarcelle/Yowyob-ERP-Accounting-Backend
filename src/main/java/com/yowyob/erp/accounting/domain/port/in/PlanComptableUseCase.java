@@ -11,6 +11,7 @@ import com.yowyob.erp.shared.domain.exception.BusinessException;
 import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Set;
 import java.util.UUID;
 import reactor.core.publisher.Mono;
 
@@ -20,6 +21,8 @@ import reactor.core.publisher.Mono;
 public interface PlanComptableUseCase {
     Mono<Void> initializePlanComptableForOrganization(UUID organization_id);
     Mono<Long> provisionPlanComptableForOrganization(UUID organization_id);
+    Mono<Long> completePlanFromTemplate(UUID organization_id);
+    Mono<Long> resetPlanToTemplate(UUID organization_id, Set<String> protected_accounts);
     Mono<PlanComptableDto> createAccount(PlanComptableDto dto);
     Mono<List<PlanComptableDto>> getAllAccounts();
     Mono<List<PlanComptableDto>> getAllActiveAccounts();

@@ -44,6 +44,12 @@ public class CoutProduitService {
                             .coutAchat(dto.getCoutAchat())
                             .coutProduction(dto.getCoutProduction())
                             .coutRevient(dto.getCoutRevient())
+                            .coutMainOeuvre(dto.getCoutMainOeuvre())
+                            .chiffreAffaires(dto.getChiffreAffaires())
+                            .chargesVariables(dto.getChargesVariables())
+                            .chargesFixesSpecifiques(dto.getChargesFixesSpecifiques())
+                            .quantitePrevue(dto.getQuantitePrevue())
+                            .quantiteReelle(dto.getQuantiteReelle())
                             .methodeStock(dto.getMethodeStock())
                             .periodeId(dto.getPeriodeId())
                             .createdAt(now)
@@ -74,6 +80,12 @@ public class CoutProduitService {
                             existing.setCoutAchat(dto.getCoutAchat());
                             existing.setCoutProduction(dto.getCoutProduction());
                             existing.setCoutRevient(dto.getCoutRevient());
+                            existing.setCoutMainOeuvre(dto.getCoutMainOeuvre());
+                            existing.setChiffreAffaires(dto.getChiffreAffaires());
+                            existing.setChargesVariables(dto.getChargesVariables());
+                            existing.setChargesFixesSpecifiques(dto.getChargesFixesSpecifiques());
+                            existing.setQuantitePrevue(dto.getQuantitePrevue());
+                            existing.setQuantiteReelle(dto.getQuantiteReelle());
                             existing.setMethodeStock(dto.getMethodeStock());
                             existing.setPeriodeId(dto.getPeriodeId());
                             existing.setUpdatedAt(LocalDateTime.now());
@@ -123,6 +135,18 @@ public class CoutProduitService {
         if (dto.getCoutRevient() != null && dto.getCoutRevient().compareTo(BigDecimal.ZERO) < 0) {
             throw new BusinessException("Le coût de revient ne peut pas être négatif.");
         }
+        assertPositif(dto.getCoutMainOeuvre(), "La main-d'œuvre directe");
+        assertPositif(dto.getChiffreAffaires(), "Le chiffre d'affaires");
+        assertPositif(dto.getChargesVariables(), "Le montant des charges variables");
+        assertPositif(dto.getChargesFixesSpecifiques(), "Le montant des charges fixes spécifiques");
+        assertPositif(dto.getQuantitePrevue(), "La quantité prévue");
+        assertPositif(dto.getQuantiteReelle(), "La quantité réelle");
+    }
+
+    private void assertPositif(BigDecimal valeur, String libelle) {
+        if (valeur != null && valeur.signum() < 0) {
+            throw new BusinessException(libelle + " ne peut pas être négatif.");
+        }
     }
 
     private Mono<Void> assertUniqueness(UUID orgId, CoutProduitDto dto, UUID excludeId) {
@@ -145,6 +169,12 @@ public class CoutProduitService {
             .coutAchat(entity.getCoutAchat())
             .coutProduction(entity.getCoutProduction())
             .coutRevient(entity.getCoutRevient())
+            .coutMainOeuvre(entity.getCoutMainOeuvre())
+            .chiffreAffaires(entity.getChiffreAffaires())
+            .chargesVariables(entity.getChargesVariables())
+            .chargesFixesSpecifiques(entity.getChargesFixesSpecifiques())
+            .quantitePrevue(entity.getQuantitePrevue())
+            .quantiteReelle(entity.getQuantiteReelle())
             .methodeStock(entity.getMethodeStock())
             .periodeId(entity.getPeriodeId())
             .build();

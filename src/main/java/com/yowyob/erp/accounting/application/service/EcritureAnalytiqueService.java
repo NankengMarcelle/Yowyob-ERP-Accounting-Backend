@@ -94,7 +94,8 @@ public class EcritureAnalytiqueService {
             .createdAt(LocalDateTime.now()).updatedAt(LocalDateTime.now())
             .createdBy(user).updatedBy(user).build();
 
-        return ecritureRepo.save(entity)
+        return periodeRepo.alignerSurPeriodesComptables(orgId)
+            .then(Mono.defer(() -> ecritureRepo.save(entity)))
             .flatMap(saved -> saveLignes(saved.getId(), dto.getLignes())
                 .then(enrichDto(saved))
                 .flatMap(enriched -> storeIdempotencyIfNeeded(orgId, idempotencyKey, saved.getId())
@@ -236,7 +237,8 @@ public class EcritureAnalytiqueService {
                         e.setUpdatedAt(LocalDateTime.now());
                         e.setUpdatedBy(user);
                         e.setNotNew();
-                        return ligneRepo.deleteByEcritureId(id)
+                        return periodeRepo.alignerSurPeriodesComptables(orgId)
+                            .then(ligneRepo.deleteByEcritureId(id))
                             .then(ecritureRepo.save(e))
                             .flatMap(saved -> saveLignes(saved.getId(), dto.getLignes())
                                 .then(enrichDto(saved)));

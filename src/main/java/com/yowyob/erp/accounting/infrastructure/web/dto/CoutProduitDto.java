@@ -30,4 +30,15 @@ public class CoutProduitDto {
 
     @NotNull(message = "La période est obligatoire")
     private UUID periodeId;
+
+    /*
+     * Montants et quantités de la période, saisis par l'utilisateur. Ils restent facultatifs :
+     * une valeur absente vaut « non renseigné » et n'est jamais remplacée par une estimation.
+     */
+    private BigDecimal coutMainOeuvre;
+    private BigDecimal chiffreAffaires;
+    private BigDecimal chargesVariables;
+    private BigDecimal chargesFixesSpecifiques;
+    private BigDecimal quantitePrevue;
+    private BigDecimal quantiteReelle;
 }

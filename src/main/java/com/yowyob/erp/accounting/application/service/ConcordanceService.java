@@ -26,6 +26,7 @@ public class ConcordanceService {
     private final EcritureAnalytiqueRepository ecritureRepo;
     private final PeriodeComptableRepository periodeComptableRepo;
     private final ChargeVentileeService chargeVentileeService;
+    private final DetailEcritureRepository detailRepo;
 
     public Mono<ConcordancePeriodeDto> getPeriode(UUID periodeId) {
         return getLignesManuelles(periodeId)
@@ -80,8 +81,11 @@ public class ConcordanceService {
 
     private Mono<ConcordanceCalculDto> compute(UUID periodeId, List<LigneConcordanceDto> manuelles) {
         return ReactiveOrganizationContext.getOrganizationId()
-            .flatMap(orgId -> chargeVentileeService.getAll(periodeId, null).collectList()
-                .zipWith(ecritureRepo.findByOrganizationIdAndStatutAndPeriodeId(orgId, "VALIDEE", periodeId).collectList())
+            .flatMap(orgId -> Mono.zip(
+                    chargeVentileeService.getAll(periodeId, null).collectList(),
+                    ecritureRepo.findByOrganizationIdAndStatutAndPeriodeId(orgId, "VALIDEE", periodeId).collectList(),
+                    detailRepo.sumChargesValideesByPeriode(orgId, periodeId).defaultIfEmpty(ConcordanceCalculHelper.zero()),
+                    detailRepo.sumProduitsValidesByPeriode(orgId, periodeId).defaultIfEmpty(ConcordanceCalculHelper.zero()))
                 .flatMap(tuple -> {
                     List<ChargeVentileeDto> charges = tuple.getT1();
                     var ecritures = tuple.getT2();
@@ -89,7 +93,9 @@ public class ConcordanceService {
                     List<LigneConcordanceDto> auto = ConcordanceCalculHelper.buildLignesAutoFromCharges(charges, periodeId);
                     List<LigneConcordanceDto> lignes = ConcordanceCalculHelper.mergeLignes(manuelles, auto);
                     BigDecimal sommeDiff = ConcordanceCalculHelper.sommeLignes(lignes);
-                    BigDecimal resultCG = ConcordanceCalculHelper.zero();
+                    BigDecimal totalChargesCG = tuple.getT3();
+                    BigDecimal totalProduitsCG = tuple.getT4();
+                    BigDecimal resultCG = totalProduitsCG.subtract(totalChargesCG);
                     BigDecimal totalAnalytique = ConcordanceCalculHelper.sumEcrituresValidees(ecritures, periodeId);
                     BigDecimal resultCA = resultCG.add(sommeDiff);
                     BigDecimal ecartVerif = resultCA.subtract(totalAnalytique);
@@ -99,8 +105,8 @@ public class ConcordanceService {
                             .periodeId(periodeId)
                             .periodeCgLibelle(libelle)
                             .resultCG(resultCG)
-                            .totalChargesCG(ConcordanceCalculHelper.zero())
-                            .totalProduitsCG(ConcordanceCalculHelper.zero())
+                            .totalChargesCG(totalChargesCG)
+                            .totalProduitsCG(totalProduitsCG)
                             .totalNonInc(ConcordanceCalculHelper.sumChargesNonInc(charges, periodeId))
                             .totalIncorporable(ConcordanceCalculHelper.sumChargesIncorporable(charges, periodeId))
                             .totalAnalytiqueEcritures(totalAnalytique)

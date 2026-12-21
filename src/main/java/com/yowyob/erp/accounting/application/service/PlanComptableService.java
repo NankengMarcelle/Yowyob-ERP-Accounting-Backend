@@ -5,6 +5,7 @@ import com.yowyob.erp.accounting.infrastructure.web.dto.JournalAuditDto;
 import com.yowyob.erp.accounting.infrastructure.web.dto.PlanComptableDto;
 import com.yowyob.erp.accounting.domain.model.JournalAudit;
 import com.yowyob.erp.accounting.domain.model.PlanComptable;
+import com.yowyob.erp.accounting.domain.model.PlanComptableTemplate;
 import com.yowyob.erp.accounting.domain.model.Organization;
 import com.yowyob.erp.accounting.infrastructure.persistence.repository.PlanComptableRepository;
 import com.yowyob.erp.accounting.infrastructure.persistence.repository.PlanComptableTemplateRepository;
@@ -26,7 +27,12 @@ import reactor.core.publisher.Mono;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * Reactive Service for managing the accounting plan (Plan Comptable).
@@ -94,18 +100,8 @@ public class PlanComptableService implements PlanComptableUseCase {
                                                                                 + "Redémarrez le backend pour charger plan_comptable_ohada_713.csv."));
                                         }
                                         List<PlanComptable> accounts = templates.stream()
-                                                        .map(template -> PlanComptable.builder()
-                                                                        .organizationId(organization_id)
-                                                                        .no_compte(template.getNumero())
-                                                                        .classe(template.getClasse())
-                                                                        .libelle(template.getLibelle())
-                                                                        .notes(template.getNotes())
-                                                                        .actif(true)
-                                                                        .created_at(LocalDateTime.now())
-                                                                        .updated_at(LocalDateTime.now())
-                                                                        .created_by(current_user)
-                                                                        .updated_by(current_user)
-                                                                        .build())
+                                                        .map(template -> accountFromTemplate(organization_id, template,
+                                                                        current_user))
                                                         .toList();
                                         return account_repository.saveAll(accounts)
                                                         .then()
@@ -116,6 +112,118 @@ public class PlanComptableService implements PlanComptableUseCase {
                                                                         "Successfully initialized {} accounts for organization {}",
                                                                         n, organization_id));
                                 });
+        }
+
+        private PlanComptable accountFromTemplate(UUID organization_id, PlanComptableTemplate template,
+                        String current_user) {
+                return PlanComptable.builder()
+                                .organizationId(organization_id)
+                                .no_compte(template.getNumero())
+                                .classe(template.getClasse())
+                                .libelle(template.getLibelle())
+                                .notes(template.getNotes())
+                                .actif(true)
+                                .created_at(LocalDateTime.now())
+                                .updated_at(LocalDateTime.now())
+                                .created_by(current_user)
+                                .updated_by(current_user)
+                                .build();
+        }
+
+        /**
+         * Ajoute au plan de l'organisation les seuls comptes standards qui lui manquent. Les comptes
+         * déjà présents, même renommés ou désactivés, ne sont jamais modifiés.
+         *
+         * @return le nombre de comptes ajoutés
+         */
+        @Transactional
+        public Mono<Long> completePlanFromTemplate(UUID organization_id) {
+                return ensureOrganizationExists(organization_id)
+                                .then(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"))
+                                .flatMap(current_user -> Mono.zip(loadTemplates(), existingAccounts(organization_id))
+                                                .flatMap(t -> {
+                                                        List<PlanComptable> missing = t.getT1().stream()
+                                                                        .filter(tpl -> !t.getT2().containsKey(tpl.getNumero()))
+                                                                        .map(tpl -> accountFromTemplate(organization_id, tpl,
+                                                                                        current_user))
+                                                                        .toList();
+                                                        return account_repository.saveAll(missing).then()
+                                                                        .then(evictPlanCaches(organization_id))
+                                                                        .thenReturn((long) missing.size());
+                                                }));
+        }
+
+        /**
+         * Remet le plan au standard : comptes manquants ajoutés, libellés d'origine rétablis, comptes hors
+         * standard désactivés (jamais supprimés). {@code protected_accounts} liste les comptes utilisés
+         * ailleurs, qui restent actifs. L'appelant garantit l'absence d'écritures.
+         *
+         * @return le nombre de comptes ajoutés, rétablis ou désactivés
+         */
+        @Transactional
+        public Mono<Long> resetPlanToTemplate(UUID organization_id, Set<String> protected_accounts) {
+                return ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system")
+                                .flatMap(current_user -> Mono.zip(loadTemplates(), existingAccounts(organization_id))
+                                                .flatMap(t -> {
+                                                        Map<String, PlanComptableTemplate> standard = t.getT1().stream()
+                                                                        .collect(Collectors.toMap(
+                                                                                        PlanComptableTemplate::getNumero,
+                                                                                        Function.identity(), (a, b) -> a));
+                                                        List<PlanComptable> changed = t.getT2().values().stream()
+                                                                        .filter(account -> alignWithStandard(account,
+                                                                                        standard.get(account.getNo_compte()),
+                                                                                        protected_accounts))
+                                                                        .toList();
+                                                        changed.forEach(account -> {
+                                                                account.setUpdated_at(LocalDateTime.now());
+                                                                account.setUpdated_by(current_user);
+                                                                account.setNotNew();
+                                                        });
+                                                        return account_repository.saveAll(changed).then()
+                                                                        .thenReturn((long) changed.size());
+                                                }))
+                                .flatMap(changed -> completePlanFromTemplate(organization_id)
+                                                .map(added -> added + changed));
+        }
+
+        /** Applique le standard à un compte existant ; renvoie {@code true} si le compte a changé. */
+        private boolean alignWithStandard(PlanComptable account, PlanComptableTemplate standard,
+                        Set<String> protected_accounts) {
+                if (standard == null) {
+                        if (Boolean.FALSE.equals(account.getActif())
+                                        || protected_accounts.contains(account.getNo_compte())) {
+                                return false;
+                        }
+                        account.setActif(false);
+                        return true;
+                }
+                if (Boolean.TRUE.equals(account.getActif())
+                                && Objects.equals(account.getLibelle(), standard.getLibelle())) {
+                        return false;
+                }
+                account.setActif(true);
+                account.setLibelle(standard.getLibelle());
+                return true;
+        }
+
+        private Mono<List<PlanComptableTemplate>> loadTemplates() {
+                return template_repository.findAll()
+                                .collectList()
+                                .flatMap(templates -> templates.isEmpty()
+                                                ? Mono.error(new BusinessException(
+                                                                "Le modèle du plan comptable n'est pas encore chargé sur le serveur."))
+                                                : Mono.just(templates));
+        }
+
+        private Mono<Map<String, PlanComptable>> existingAccounts(UUID organization_id) {
+                return account_repository.findByOrganization_Id(organization_id)
+                                .collectMap(PlanComptable::getNo_compte);
+        }
+
+        private Mono<Void> evictPlanCaches(UUID organization_id) {
+                return redis_service.delete(CACHE_ALL + organization_id)
+                                .then(redis_service.delete(CACHE_ACTIVE + organization_id))
+                                .then();
         }
 
         /**

@@ -36,6 +36,25 @@ public class CoutProduit implements SettablePersistable<UUID> {
     @Column("cout_revient")
     private BigDecimal coutRevient;
 
+    /** Part de main-d'œuvre directe comprise dans le coût de production. */
+    @Column("cout_main_oeuvre")
+    private BigDecimal coutMainOeuvre;
+
+    @Column("chiffre_affaires")
+    private BigDecimal chiffreAffaires;
+
+    @Column("charges_variables")
+    private BigDecimal chargesVariables;
+
+    @Column("charges_fixes_specifiques")
+    private BigDecimal chargesFixesSpecifiques;
+
+    @Column("quantite_prevue")
+    private BigDecimal quantitePrevue;
+
+    @Column("quantite_reelle")
+    private BigDecimal quantiteReelle;
+
     @Column("methode_stock")
     private String methodeStock;
 
