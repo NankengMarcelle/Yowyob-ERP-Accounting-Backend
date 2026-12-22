@@ -26,7 +26,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/accounting/paie")
 @RequiredArgsConstructor
-@Tag(name = "Payroll (Paie)", description = "Gestion des bulletins de salaires et comptabilisation OHADA (6611, 4311, 4441, 4220, 6613, 4312)")
+@Tag(name = "Payroll (Paie)", description = "Paie du mois et son écriture comptable SYSCOHADA (6611, 4313, 4472, 4286, 422, 6641, 431, 433)")
 @SecurityRequirement(name = "BasicAuth")
 public class PaieController {
 
@@ -38,6 +38,13 @@ public class PaieController {
         return paie_service.create(dto)
             .map(r -> ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponseWrapper.success(r, "Bulletin de paie créé")));
+    }
+
+    @GetMapping
+    @Operation(summary = "Lister les paies, de la plus récente à la plus ancienne")
+    public Mono<ResponseEntity<ApiResponseWrapper<List<LignePaieDto>>>> findAll() {
+        return paie_service.findAll().collectList()
+            .map(list -> ResponseEntity.ok(ApiResponseWrapper.success(list, list.size() + " paie(s)")));
     }
 
     @GetMapping("/{id}")
@@ -78,9 +85,16 @@ public class PaieController {
 
     @PostMapping("/{id}/comptabiliser")
     @Operation(summary = "Comptabiliser un bulletin de paie",
-        description = "Génère automatiquement les écritures OHADA : D6611/C4311/C4441/C4220 pour les salaires, D6613/C4312 pour les charges patronales")
+        description = "Écriture datée du dernier jour du mois : salaires (6611, 4313, 4472, 4286, 422) et charges de l'employeur (6641, 431, 433)")
     public Mono<ResponseEntity<ApiResponseWrapper<LignePaieDto>>> comptabiliser(@PathVariable UUID id) {
         return paie_service.comptabiliser(id)
             .map(r -> ResponseEntity.ok(ApiResponseWrapper.success(r, "Bulletin comptabilisé — écritures générées")));
+    }
+
+    @PostMapping("/{id}/annuler-comptabilisation")
+    @Operation(summary = "Annuler la comptabilisation d'une paie", description = "Passe l'écriture inverse et remet la paie en brouillon")
+    public Mono<ResponseEntity<ApiResponseWrapper<LignePaieDto>>> annulerComptabilisation(@PathVariable UUID id) {
+        return paie_service.annulerComptabilisation(id)
+            .map(r -> ResponseEntity.ok(ApiResponseWrapper.success(r, "Comptabilisation annulée")));
     }
 }

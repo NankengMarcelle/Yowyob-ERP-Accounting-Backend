@@ -30,6 +30,10 @@ public class EcritureComptableDto {
 
     private UUID id;
 
+    /** Agence qui a saisi la pièce ; vide si elle vient de l'organisation. Ignorée en écriture. */
+    @JsonProperty(value = "agenceId", access = JsonProperty.Access.READ_ONLY)
+    private UUID agence_id;
+
     @JsonProperty("numeroEcriture")
     private String numero_ecriture;
 

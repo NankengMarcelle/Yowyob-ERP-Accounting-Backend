@@ -18,6 +18,19 @@ public class ReactiveOrganizationContext {
     public static final String ORGANIZATION_ID_KEY = "organizationId";
     public static final String TENANT_ID_KEY = "tenantId";
     public static final String USER_ID_KEY = "userId";
+    /** Agence de l'espace ouvert ; absente dans l'espace de l'organisation (récapitulatif). */
+    public static final String AGENCY_ID_KEY = "agencyId";
+
+    /** Agence de l'espace ouvert ; vide dans l'espace de l'organisation. */
+    public static Mono<UUID> getAgencyId() {
+        return Mono.deferContextual(ctx ->
+                ctx.hasKey(AGENCY_ID_KEY) ? Mono.just(ctx.<UUID>get(AGENCY_ID_KEY)) : Mono.empty());
+    }
+
+    /** {@code true} si la requête se fait dans l'espace d'une agence. */
+    public static Mono<Boolean> dansUneAgence() {
+        return Mono.deferContextual(ctx -> Mono.just(ctx.hasKey(AGENCY_ID_KEY)));
+    }
 
     /**
      * Gets the tenant ID from the Reactor Context.

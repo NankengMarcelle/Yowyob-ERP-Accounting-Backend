@@ -61,13 +61,16 @@ public class ImmobilisationDto {
     @Builder.Default
     private String statut = "ACTIF";
 
-    // Cession
+    // Sortie du bien (prix hors taxes ; nul pour une mise au rebut)
     private LocalDate dateCession;
     private BigDecimal prixCession;
-    private UUID compteProductCessionId;
-    private UUID compteVNCId;
 
     // Lecture seule
+    private UUID ecritureSortieId;
+    /** Amortissements déjà comptabilisés. */
+    private BigDecimal cumulAmortissements;
+    /** Valeur restante dans les livres ; zéro si le bien est sorti. */
+    private BigDecimal valeurNette;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
     private String createdBy;

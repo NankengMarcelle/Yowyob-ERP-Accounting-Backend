@@ -1,290 +1,186 @@
 package com.yowyob.erp.accounting.application.service;
-import com.yowyob.erp.accounting.domain.port.in.DeclarationFiscaleUseCase;
 
-import com.yowyob.erp.accounting.infrastructure.web.dto.DeclarationFiscaleDto;
-import com.yowyob.erp.accounting.infrastructure.web.dto.JournalAuditDto;
-import com.yowyob.erp.accounting.domain.model.DeclarationFiscale;
-import com.yowyob.erp.accounting.domain.model.Organization;
-import com.yowyob.erp.accounting.infrastructure.persistence.repository.DeclarationFiscaleRepository;
-import com.yowyob.erp.shared.domain.exception.BusinessException;
-import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
-import com.yowyob.erp.config.kafka.KafkaMessageService;
-import com.yowyob.erp.config.redis.RedisService;
-import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.UUID;
+
+import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import com.yowyob.erp.accounting.domain.model.DeclarationFiscale;
+import com.yowyob.erp.accounting.domain.port.in.DeclarationFiscaleUseCase;
+import com.yowyob.erp.accounting.infrastructure.persistence.repository.DeclarationFiscaleRepository;
+import com.yowyob.erp.accounting.infrastructure.web.dto.DeclarationFiscaleDto;
+import com.yowyob.erp.accounting.infrastructure.web.dto.JournalAuditDto;
+import com.yowyob.erp.config.kafka.KafkaMessageService;
+import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
+import com.yowyob.erp.shared.domain.exception.BusinessException;
+import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
+
+import lombok.RequiredArgsConstructor;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
-import java.time.Duration;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.util.Optional;
-import java.util.UUID;
-
 /**
- * Service for managing tax declarations (DeclarationFiscale).
- * Handles CRUD operations, retrieval by organization, type, and period range.
- * Integrates with Redis for caching and Kafka for audit logging.
- * 
- * @author Leonel Delmat AZANGUE
- * @date 30.09.25
+ * Déclarations fiscales : la TVA est calculée depuis les écritures, les autres sont saisies.
+ * Une déclaration déposée ne change plus : seuls son statut, son numéro et ses notes évoluent.
  */
 @Service
 @RequiredArgsConstructor
-@Slf4j
 public class DeclarationFiscaleService implements DeclarationFiscaleUseCase {
 
-        private final DeclarationFiscaleRepository declaration_repository;
-        private final KafkaMessageService kafka_service;
-        private final RedisService redis_service;
-        private final DeclarationGeneratorService generator_service;
+    static final String BROUILLON = "BROUILLON";
+    private static final String DEPOSEE = "DEPOSEE";
+    private static final String PAYEE = "PAYEE";
 
-        private static final String CACHE_KEY_PREFIX = "declaration_fiscale:";
+    private final DeclarationFiscaleRepository declarations;
+    private final R2dbcEntityTemplate base;
+    private final KafkaMessageService kafka;
+    private final DeclarationGeneratorService calcul;
 
-        /**
-         * Creates or updates a tax declaration.
-         * 
-         * @param dto the declaration data
-         * @return the saved declaration DTO
-         */
-        @Transactional
-        public Mono<DeclarationFiscaleDto> saveDeclaration(DeclarationFiscaleDto dto) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .zipWith(ReactiveOrganizationContext.getCurrentOrganizationAsOrganization())
-                                .flatMap(tuple -> {
-                                        UUID organization_id = tuple.getT1();
-                                        Organization organization = tuple.getT2();
-                                        String current_user = Optional
-                                                        .ofNullable(ReactiveOrganizationContext.getCurrentUser().block())
-                                                        .orElse("system"); 
+    private record Contexte(UUID org, String user) {
+    }
 
-                                        Mono<DeclarationFiscale> entityMono;
-                                        if (dto.getId() != null) {
-                                                entityMono = declaration_repository
-                                                                .findByOrganizationIdAndId(organization_id, dto.getId())
-                                                                .switchIfEmpty(
-                                                                                Mono.error(new ResourceNotFoundException(
-                                                                                                "Tax declaration",
-                                                                                                dto.getId().toString())))
-                                                                .doOnNext(e -> log.info(
-                                                                                "Updating tax declaration {} for organization {}",
-                                                                                dto.getId(),
-                                                                                organization_id));
-                                        } else {
-                                                DeclarationFiscale newEntity = new DeclarationFiscale();
-                                                newEntity.setOrganizationId(organization_id);
-                                                newEntity.setCreated_by(current_user);
-                                                log.info("Creating new tax declaration for organization {}", organization_id);
-                                                entityMono = Mono.just(newEntity);
-                                        }
+    private static Mono<Contexte> contexte() {
+        return ReactiveOrganizationContext.getOrganizationId()
+            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"), Contexte::new);
+    }
 
-                                        return entityMono.flatMap(entity -> {
-                                                entity.setType_declaration(dto.getType_declaration());
-                                                entity.setPeriode_debut(dto.getPeriode_debut());
-                                                entity.setPeriode_fin(dto.getPeriode_fin());
-                                                entity.setMontant_total(dto.getMontant_total());
-                                                entity.setDate_generation(dto.getDate_generation());
-                                                entity.setStatut(dto.getStatut());
-                                                entity.setNumero_declaration(dto.getNumero_declaration());
-                                                entity.setDonnees_declaration(dto.getDonnees_declaration());
-                                                entity.setNotes(dto.getNotes());
-                                                entity.setUpdated_by(current_user);
-                                                entity.setUpdated_at(LocalDateTime.now());
-                                                if (entity.getCreated_at() == null) {
-                                                        entity.setCreated_at(LocalDateTime.now());
-                                                }
+    @Override
+    @Transactional
+    public Mono<DeclarationFiscaleDto> saveDeclaration(DeclarationFiscaleDto dto) {
+        return contexte().flatMap(c -> Mono.fromRunnable(() -> verifier(dto))
+            .then(dto.getId() == null ? creer(c, dto) : modifier(c, dto)));
+    }
 
-                                                return declaration_repository.save(entity)
-                                                                .flatMap(saved -> {
-                                                                        DeclarationFiscaleDto result = mapToDto(saved);
-                                                                        String auditAction = dto.getId() != null
-                                                                                        ? "TAX_DECLARATION_UPDATED"
-                                                                                        : "TAX_DECLARATION_CREATED";
-                                                                        String auditDetails = "Tax declaration " + (dto
-                                                                                        .getNumero_declaration() != null
-                                                                                                        ? dto.getNumero_declaration()
-                                                                                                        : saved.getId());
+    private Mono<DeclarationFiscaleDto> creer(Contexte c, DeclarationFiscaleDto dto) {
+        DeclarationFiscale d = new DeclarationFiscale();
+        d.setId(UUID.randomUUID());
+        d.setOrganizationId(c.org());
+        d.setCreated_by(c.user());
+        d.setCreated_at(LocalDateTime.now());
+        remplir(d, dto, c.user());
+        return base.insert(d).flatMap(e -> tracer(c, e, "TAX_DECLARATION_CREATED"));
+    }
 
-                                                                        return redis_service.delete(CACHE_KEY_PREFIX
-                                                                                        + "all:" + organization_id)
-                                                                                        .then(logAudit(organization,
-                                                                                                        current_user,
-                                                                                                        auditAction,
-                                                                                                        auditDetails))
-                                                                                        .thenReturn(result);
-                                                                });
-                                        });
-                                });
+    private Mono<DeclarationFiscaleDto> modifier(Contexte c, DeclarationFiscaleDto dto) {
+        return trouver(c.org(), dto.getId()).flatMap(d -> {
+            boolean memesChiffres = d.getType_declaration().equals(dto.getType_declaration())
+                && d.getPeriode_debut().equals(dto.getPeriode_debut()) && d.getPeriode_fin().equals(dto.getPeriode_fin())
+                && Double.compare(d.getMontant_total(), dto.getMontant_total()) == 0;
+            if (!BROUILLON.equals(d.getStatut()) && !memesChiffres) {
+                return Mono.error(new BusinessException(
+                    "Cette déclaration est déjà déposée : sa période et son montant ne peuvent plus changer."));
+            }
+            remplir(d, dto, c.user());
+            return declarations.save(d).flatMap(e -> tracer(c, e, "TAX_DECLARATION_UPDATED"));
+        });
+    }
+
+    /** Recalcule le brouillon de la même période s'il existe, au lieu d'en créer un second. */
+    @Override
+    @Transactional
+    public Mono<DeclarationFiscaleDto> generateDeclaration(String type, LocalDate debut, LocalDate fin) {
+        if (!"TVA".equalsIgnoreCase(type)) {
+            return Mono.error(new BusinessException(
+                "Seule la TVA est calculée automatiquement. Saisissez les autres déclarations à la main."));
         }
-
-        /**
-         * Retrieves a declaration by its ID.
-         * 
-         * @param id the declaration ID
-         * @return an optional containing the declaration DTO
-         */
-        public Mono<DeclarationFiscaleDto> getById(UUID id) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .flatMap(organization_id -> declaration_repository.findByOrganizationIdAndId(organization_id, id)
-                                                .map(this::mapToDto));
+        if (debut.isAfter(fin)) {
+            return Mono.error(new BusinessException("La date de début doit être avant la date de fin."));
         }
+        return contexte().flatMap(c -> declarations.findByOrganizationIdAndTypeDeclaration(c.org(), "TVA")
+            .filter(d -> !d.getPeriode_debut().isAfter(fin) && !d.getPeriode_fin().isBefore(debut))
+            .collectList()
+            .flatMap(existantes -> {
+                DeclarationFiscale autre = existantes.stream().filter(d -> !BROUILLON.equals(d.getStatut())
+                    || !d.getPeriode_debut().equals(debut) || !d.getPeriode_fin().equals(fin)).findFirst().orElse(null);
+                if (autre != null) {
+                    return Mono.error(new BusinessException("Une déclaration de TVA existe déjà du "
+                        + autre.getPeriode_debut() + " au " + autre.getPeriode_fin() + "."));
+                }
+                return calcul.tva(c.org(), debut, fin).flatMap(dto -> {
+                    if (existantes.isEmpty()) {
+                        return creer(c, dto);
+                    }
+                    dto.setId(existantes.get(0).getId());
+                    dto.setNotes(existantes.get(0).getNotes());
+                    return modifier(c, dto);
+                });
+            }));
+    }
 
-        /**
-         * Lists all declarations for the current organization.
-         * 
-         * @return list of declaration DTOs
-         */
-        @SuppressWarnings("unchecked")
-        public Flux<DeclarationFiscaleDto> getAll() {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .flatMapMany(organization_id -> {
-                                        String cache_key = CACHE_KEY_PREFIX + "all:" + organization_id;
+    @Override
+    public Mono<DeclarationFiscaleDto> getById(UUID id) {
+        return contexte().flatMap(c -> declarations.findByOrganizationIdAndId(c.org(), id)).map(this::toDto);
+    }
 
-                                        return redis_service.get(cache_key, java.util.List.class)
-                                                        .flatMapMany(list -> Flux.fromIterable(
-                                                                        (java.util.List<DeclarationFiscaleDto>) list))
-                                                        .switchIfEmpty(
-                                                                        declaration_repository
-                                                                                        .findByOrganizationIdOrderByDateGenerationDesc(
-                                                                                                        organization_id)
-                                                                                        .map(this::mapToDto)
-                                                                                        .collectList()
-                                                                                        .flatMap(list -> redis_service
-                                                                                                        .save(cache_key, list,
-                                                                                                                        Duration.ofMinutes(
-                                                                                                                                        15))
-                                                                                                        .thenReturn(list))
-                                                                                        .flatMapMany(Flux::fromIterable));
-                                });
+    @Override
+    public Flux<DeclarationFiscaleDto> getAll() {
+        return contexte().flatMapMany(c -> declarations.findByOrganizationIdOrderByDateGenerationDesc(c.org()))
+            .map(this::toDto);
+    }
+
+    @Override
+    public Flux<DeclarationFiscaleDto> getByType(String type) {
+        return contexte().flatMapMany(c -> declarations.findByOrganizationIdAndTypeDeclaration(c.org(), type))
+            .map(this::toDto);
+    }
+
+    @Override
+    public Flux<DeclarationFiscaleDto> getByPeriodRange(LocalDate debut, LocalDate fin) {
+        return contexte().flatMapMany(c -> declarations.findByOrganizationIdAndPeriodRange(c.org(), debut, fin))
+            .map(this::toDto);
+    }
+
+    @Override
+    @Transactional
+    public Mono<Void> delete(UUID id) {
+        return contexte().flatMap(c -> trouver(c.org(), id).flatMap(d -> BROUILLON.equals(d.getStatut())
+            ? declarations.delete(d).then(tracer(c, d, "TAX_DECLARATION_DELETED")).then()
+            : Mono.error(new BusinessException("Une déclaration déposée ne peut pas être supprimée."))));
+    }
+
+    private Mono<DeclarationFiscale> trouver(UUID org, UUID id) {
+        return declarations.findByOrganizationIdAndId(org, id)
+            .switchIfEmpty(Mono.error(new ResourceNotFoundException("Déclaration", id.toString())));
+    }
+
+    private static void verifier(DeclarationFiscaleDto dto) {
+        if (dto.getPeriode_debut().isAfter(dto.getPeriode_fin())) {
+            throw new BusinessException("La date de début doit être avant la date de fin.");
         }
-
-        /**
-         * Lists declarations of a specific type.
-         * 
-         * @param type the declaration type
-         * @return list of declaration DTOs
-         */
-        public Flux<DeclarationFiscaleDto> getByType(String type) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .flatMapMany(organization_id -> declaration_repository
-                                                .findByOrganizationIdAndTypeDeclaration(organization_id, type)
-                                                .map(this::mapToDto));
+        if (!java.util.Set.of(BROUILLON, DEPOSEE, PAYEE).contains(dto.getStatut())) {
+            throw new BusinessException("Statut inconnu : " + dto.getStatut() + ".");
         }
+    }
 
-        /**
-         * Searches for declarations within a period range.
-         * 
-         * @param start the start date
-         * @param end   the end date
-         * @return list of declaration DTOs
-         */
-        public Flux<DeclarationFiscaleDto> getByPeriodRange(LocalDate start, LocalDate end) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .flatMapMany(organization_id -> declaration_repository
-                                                .findByOrganizationIdAndPeriodRange(organization_id, start, end)
-                                                .map(this::mapToDto));
-        }
+    private static void remplir(DeclarationFiscale d, DeclarationFiscaleDto dto, String user) {
+        d.setType_declaration(dto.getType_declaration());
+        d.setPeriode_debut(dto.getPeriode_debut());
+        d.setPeriode_fin(dto.getPeriode_fin());
+        d.setMontant_total(dto.getMontant_total());
+        d.setDate_generation(dto.getDate_generation());
+        d.setStatut(dto.getStatut());
+        d.setNumero_declaration(dto.getNumero_declaration());
+        d.setDonnees_declaration(dto.getDonnees_declaration());
+        d.setNotes(dto.getNotes());
+        d.setUpdated_by(user);
+        d.setUpdated_at(LocalDateTime.now());
+    }
 
-        /**
-         * Deletes a declaration.
-         * 
-         * @param id the declaration ID
-         */
-        @Transactional
-        public Mono<Void> delete(UUID id) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .zipWith(ReactiveOrganizationContext.getCurrentOrganizationAsOrganization())
-                                .flatMap(tuple -> {
-                                        UUID organization_id = tuple.getT1();
-                                        Organization organization = tuple.getT2();
-                                        String current_user = Optional
-                                                        .ofNullable(ReactiveOrganizationContext.getCurrentUser().block())
-                                                        .orElse("system"); 
+    private Mono<DeclarationFiscaleDto> tracer(Contexte c, DeclarationFiscale d, String action) {
+        return kafka.sendAuditLog(JournalAuditDto.builder().action(action).utilisateur(c.user())
+                .details(d.getType_declaration() + " du " + d.getPeriode_debut() + " au " + d.getPeriode_fin())
+                .date_action(LocalDateTime.now()).build(), c.org(), action)
+            .thenReturn(toDto(d));
+    }
 
-                                        return declaration_repository.findByOrganizationIdAndId(organization_id, id)
-                                                        .switchIfEmpty(
-                                                                        Mono.error(new ResourceNotFoundException(
-                                                                                        "Tax declaration",
-                                                                                        id.toString())))
-                                                        .flatMap(entity -> {
-                                                                DeclarationFiscaleDto result = mapToDto(entity);
-                                                                return declaration_repository.delete(entity)
-                                                                                .then(redis_service
-                                                                                                .delete(CACHE_KEY_PREFIX
-                                                                                                                + "all:"
-                                                                                                                + organization_id))
-                                                                                .then(logAudit(organization, current_user,
-                                                                                                "TAX_DECLARATION_DELETED",
-                                                                                                "Deleted tax declaration: "
-                                                                                                                + (result.getNumero_declaration() != null
-                                                                                                                                ? result.getNumero_declaration()
-                                                                                                                                : id)));
-                                                        })
-                                                        .doOnSuccess(v -> log.info(
-                                                                        "Deleted tax declaration {} for organization {}", id,
-                                                                        organization_id));
-                                });
-        }
-
-        /**
-         * Maps an entity to a DTO.
-         * 
-         * @param entity the entity to map
-         * @return the mapped DTO
-         */
-        private DeclarationFiscaleDto mapToDto(DeclarationFiscale entity) {
-                return DeclarationFiscaleDto.builder()
-                                .id(entity.getId())
-                                .type_declaration(entity.getType_declaration())
-                                .periode_debut(entity.getPeriode_debut())
-                                .periode_fin(entity.getPeriode_fin())
-                                .montant_total(entity.getMontant_total())
-                                .date_generation(entity.getDate_generation())
-                                .statut(entity.getStatut())
-                                .numero_declaration(entity.getNumero_declaration())
-                                .donnees_declaration(entity.getDonnees_declaration())
-                                .notes(entity.getNotes())
-                                .build();
-        }
-
-        private Mono<Void> logAudit(Organization organization, String utilisateur, String action, String details) {
-                // NOTE: Does KafkaService.sendAuditLog return void/future? Assuming I can wrap
-                // it or it needs update.
-                // Assuming wrapping in fromRunnable or similar if it's void, but check
-                // KafkaService.
-                return Mono.fromRunnable(() -> {
-                        JournalAuditDto auditDto = JournalAuditDto.builder()
-                                        .action(action)
-                                        .utilisateur(utilisateur)
-                                        .details(details)
-                                        .date_action(LocalDateTime.now())
-                                        .build();
-                        kafka_service.sendAuditLog(auditDto, organization.getId(), action);
-                }).then();
-        }
-
-        /**
-         * Generates a tax declaration automatically.
-         * 
-         * @param type  the declaration type (e.g., "TVA")
-         * @param start the start date
-         * @param end   the end date
-         * @return the generated declaration DTO
-         */
-        @Transactional
-        public Mono<DeclarationFiscaleDto> generateDeclaration(String type, LocalDate start, LocalDate end) {
-                return ReactiveOrganizationContext.getOrganizationId()
-                                .flatMap(organization_id -> {
-                                        if ("TVA".equalsIgnoreCase(type)) {
-                                                return generator_service.generateVatDeclaration(organization_id, start, end)
-                                                                .flatMap(generated -> saveDeclaration(
-                                                                                mapToDto(generated)));
-                                        }
-                                        return Mono.error(
-                                                        new BusinessException("Unsupported declaration type: " + type));
-                                });
-        }
+    private DeclarationFiscaleDto toDto(DeclarationFiscale d) {
+        return DeclarationFiscaleDto.builder().id(d.getId()).type_declaration(d.getType_declaration())
+            .periode_debut(d.getPeriode_debut()).periode_fin(d.getPeriode_fin()).montant_total(d.getMontant_total())
+            .date_generation(d.getDate_generation()).statut(d.getStatut())
+            .numero_declaration(d.getNumero_declaration()).donnees_declaration(d.getDonnees_declaration())
+            .notes(d.getNotes()).build();
+    }
 }

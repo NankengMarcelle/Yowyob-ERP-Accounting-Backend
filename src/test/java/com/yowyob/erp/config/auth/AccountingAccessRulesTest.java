@@ -100,6 +100,18 @@ class AccountingAccessRulesTest {
     }
 
     @Test
+    void salairesEtDeclarationsFiscalesReservesAuComptable() {
+        for (String chemin : List.of("/api/accounting/paie", "/api/accounting/paie/1",
+                "/api/accounting/tax-declarations", "/api/accounting/tax-declarations/type/TVA")) {
+            Niveau n = niveau(HttpMethod.GET, chemin);
+            assertEquals(Niveau.GESTION, n, chemin);
+            assertFalse(n.autorise(AIDE), chemin);
+        }
+        assertEquals(Niveau.LECTURE, niveau(HttpMethod.GET, "/api/accounting/bank-statements"));
+        assertEquals(Niveau.LECTURE, niveau(HttpMethod.GET, "/api/accounting/immobilisations"));
+    }
+
+    @Test
     void journalDAuditReserveAuComptable() {
         Niveau n = niveau(HttpMethod.GET, "/api/accounting/audit/logs");
         assertEquals(Niveau.GESTION, n);

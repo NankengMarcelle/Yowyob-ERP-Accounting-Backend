@@ -70,6 +70,16 @@ public class Immobilisation implements SettablePersistable<UUID> {
     @Column("capacite_totale_production")
     private BigDecimal capaciteTotaleProduction;
 
+    /** Date de cession ou de mise au rebut. */
+    @Column("date_sortie")
+    private LocalDate dateSortie;
+
+    @Column("prix_cession")
+    private BigDecimal prixCession;
+
+    @Column("ecriture_sortie_id")
+    private UUID ecritureSortieId;
+
     @Column("created_at")
     private LocalDateTime createdAt;
 

@@ -897,6 +897,7 @@ public class EcritureComptableService implements EcritureComptableUseCase {
         private EcritureComptableDto mapToDto(EcritureComptable e) {
                 return EcritureComptableDto.builder()
                                 .id(e.getId())
+                                .agence_id(e.getAgenceId())
                                 .numero_ecriture(e.getNumero_ecriture())
                                 .libelle(e.getLibelle())
                                 .date_ecriture(e.getDate_ecriture())

@@ -122,8 +122,10 @@ public final class AccountingAccessRules {
         ecrire(r, A + "/organizations/**", Niveau.SUPERVISION);
         ecrire(r, A + "/agences/**", Niveau.SUPERVISION);
 
-        // ── Lectures réservées : journal d'audit (comptable et responsable) ──
+        // ── Lectures réservées : audit, salaires et déclarations fiscales (comptable et responsable) ──
         r.add(new Regle(HttpMethod.GET, A + "/audit/**", Niveau.GESTION));
+        r.add(new Regle(HttpMethod.GET, A + "/paie/**", Niveau.GESTION));
+        r.add(new Regle(HttpMethod.GET, A + "/tax-declarations/**", Niveau.GESTION));
 
         // ── Saisie : ouverte à l'aide-comptable ──
         // Pièces comptables : créer, modifier et supprimer un brouillon ; la validation reste au comptable.
@@ -217,6 +219,46 @@ public final class AccountingAccessRules {
             }
         }
         return null;
+    }
+
+    // ── Structure commune : modifiable seulement dans l'espace de l'organisation ──
+
+    /** Réglages, exercices, périodes et clôtures : communs à toutes les agences. */
+    private static final String[] COMMUN = { A + "/settings/**", A + "/setup/**", A + "/subscriptions/**",
+            "/api/comptable/cloture/**", A + "/exercices/**", A + "/periodes/**", A + "/currencies/**",
+            A + "/analytique/periodes/**", A + "/analytique/config/**", A + "/plan-comptable/admin/**",
+            A + "/plan-comptable/import", A + "/organizations/**", A + "/agences/**" };
+
+    /** Une agence peut y ajouter un élément, mais pas modifier ni supprimer ceux que toutes partagent. */
+    private static final String[] COMMUN_AJOUT_PERMIS = { A + "/plan-comptable/**", A + "/comptes/**",
+            A + "/journals/**", A + "/taxes/**", A + "/operations/**", A + "/exchange-rates/**", A + "/analytics/**",
+            A + "/analytique/journaux/**", A + "/analytique/unites-oeuvre/**", A + "/analytique/repartitions/**",
+            A + "/analytique/fiches-cout-standard/**", A + "/analytique/methodes-calcul-cout/**",
+            A + "/analytique/prix-cessions/**", A + "/analytique/regles-incorporation/**",
+            A + "/analytique/regles-valorisation-stock/**" };
+
+    /**
+     * {@code true} si cette requête modifie un élément commun à toutes les agences : elle est alors
+     * refusée dans l'espace d'une agence, quel que soit le rôle.
+     */
+    public static boolean reserveeAOrganisation(HttpMethod methode, String chemin) {
+        if (HttpMethod.GET.equals(methode) || HttpMethod.HEAD.equals(methode) || HttpMethod.OPTIONS.equals(methode)) {
+            return false;
+        }
+        PathContainer path = PathContainer.parsePath(chemin);
+        for (String motif : COMMUN) {
+            if (motif(motif).matches(path)) {
+                return true;
+            }
+        }
+        if (!HttpMethod.POST.equals(methode)) {
+            for (String motif : COMMUN_AJOUT_PERMIS) {
+                if (motif(motif).matches(path)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static PathPattern motif(String motif) {

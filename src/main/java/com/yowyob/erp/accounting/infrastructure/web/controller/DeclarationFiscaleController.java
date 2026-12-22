@@ -3,7 +3,6 @@ package com.yowyob.erp.accounting.infrastructure.web.controller;
 import com.yowyob.erp.accounting.infrastructure.web.dto.DeclarationFiscaleDto;
 import com.yowyob.erp.accounting.domain.port.in.DeclarationFiscaleUseCase;
 import com.yowyob.erp.shared.infrastructure.dto.ApiResponseWrapper;
-import com.yowyob.erp.shared.domain.exception.BusinessException;
 import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -68,10 +67,6 @@ public class DeclarationFiscaleController {
                     log.info("Tax declaration saved: {}", saved.getType_declaration());
                     return ResponseEntity.status(HttpStatus.CREATED)
                             .body(ApiResponseWrapper.success(saved, "Tax declaration saved successfully"));
-                })
-                .onErrorResume(e -> {
-                    log.error("Error saving tax declaration: {}", e.getMessage());
-                    return Mono.error(new BusinessException("Error saving tax declaration: " + e.getMessage()));
                 });
     }
 
@@ -155,11 +150,7 @@ public class DeclarationFiscaleController {
                     log.info("Tax declaration deleted: {}", id);
                     return ResponseEntity
                             .ok(ApiResponseWrapper.<Void>success(null, "Tax declaration deleted successfully"));
-                }))
-                .onErrorResume(e -> {
-                    log.error("Error deleting tax declaration: {}", e.getMessage());
-                    return Mono.error(new ResourceNotFoundException("Tax declaration", id.toString()));
-                });
+                }));
     }
 
     /**

@@ -2,6 +2,7 @@ package com.yowyob.erp.config.redis;
 
 import java.time.Duration;
 
+import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -17,6 +18,10 @@ import reactor.core.publisher.Mono;
  * - application cache
  * - account balances
  * - key verification
+ *
+ * <p>Les clés sont construites par organisation. Dans l'espace d'une agence, le cache est donc
+ * ignoré (ni lu, ni écrit) : une agence ne doit ni voir ni remplacer les chiffres des autres.
+ * L'effacement reste effectif, pour que le récapitulatif suive les saisies des agences.</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -30,20 +35,25 @@ public class RedisService {
      * Saves a value with TTL
      */
     public Mono<Boolean> save(String key, Object value, Duration ttl) {
-        return reactive_redis_template.opsForValue().set(key, value, ttl)
+        return horsAgence(Mono.defer(() -> reactive_redis_template.opsForValue().set(key, value, ttl))
                 .doOnSuccess(v -> log.debug("💾 Value saved in Redis: {}", key))
                 .doOnError(e -> log.error("❌ Error saving to Redis for key {}", key, e))
-                .onErrorReturn(false);
+                .onErrorReturn(false), false);
     }
 
     /**
      * Retrieves a value with expected type
      */
     public <T> Mono<T> get(String key, Class<T> type) {
-        return reactive_redis_template.opsForValue().get(key)
+        return horsAgence(Mono.defer(() -> reactive_redis_template.opsForValue().get(key))
                 .map(value -> object_mapper.convertValue(value, type))
                 .doOnError(e -> log.error("❌ Error retrieving from Redis for key {}", key, e))
-                .onErrorResume(e -> Mono.empty());
+                .onErrorResume(e -> Mono.empty()), null);
+    }
+
+    private static <T> Mono<T> horsAgence(Mono<T> operation, T dansUneAgence) {
+        return ReactiveOrganizationContext.dansUneAgence()
+                .flatMap(agence -> agence ? Mono.justOrEmpty(dansUneAgence) : operation);
     }
 
     /**

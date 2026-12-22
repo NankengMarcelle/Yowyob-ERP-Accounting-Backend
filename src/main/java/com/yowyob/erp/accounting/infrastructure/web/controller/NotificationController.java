@@ -18,7 +18,6 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
@@ -39,21 +38,19 @@ public class NotificationController {
 
     /**
      * SSE stream — frontend connects here to receive real-time push notifications.
-     * EventSource cannot send headers: token + tenantId are passed as query params.
+     * EventSource cannot send headers: token + organizationId (+ agencyId) are passed as query params.
      */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @Operation(summary = "SSE stream for real-time notifications (connect once per session)")
-    public Flux<ServerSentEvent<Notification>> stream(
-            @RequestParam(name = "tenantId", required = false) UUID tenantIdParam) {
+    public Flux<ServerSentEvent<Notification>> stream() {
 
-        Mono<UUID> tenantMono = tenantIdParam != null
-                ? Mono.just(tenantIdParam)
-                : ReactiveOrganizationContext.getOrganizationId()
-                        .switchIfEmpty(Mono.error(new ResponseStatusException(
-                                HttpStatus.BAD_REQUEST, "tenantId is required")));
-
-        return tenantMono.flatMapMany(tenantId -> {
-            Flux<ServerSentEvent<Notification>> notifications = sseBroker.streamForTenant(tenantId);
+        // L'organisation vient du contexte vérifié, jamais d'un paramètre libre.
+        return ReactiveOrganizationContext.getOrganizationId()
+                .switchIfEmpty(Mono.error(new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST, "organizationId is required")))
+                .flatMapMany(organizationId -> Flux.deferContextual(ctx -> {
+            UUID agenceId = ctx.getOrDefault(ReactiveOrganizationContext.AGENCY_ID_KEY, null);
+            Flux<ServerSentEvent<Notification>> notifications = sseBroker.stream(organizationId, agenceId);
 
             Flux<ServerSentEvent<Notification>> heartbeat = Flux.interval(Duration.ZERO, Duration.ofSeconds(30))
                     .map(tick -> ServerSentEvent.<Notification>builder()
@@ -64,7 +61,7 @@ public class NotificationController {
                     .startWith(ServerSentEvent.<Notification>builder()
                             .comment("connected")
                             .build());
-        });
+        }));
     }
 
     @GetMapping("/unread")

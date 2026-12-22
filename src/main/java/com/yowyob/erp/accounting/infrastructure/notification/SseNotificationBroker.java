@@ -19,40 +19,44 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class SseNotificationBroker {
 
-    // One Sink per tenant. Multicast = multiple subscribers (multiple browser tabs)
-    private final Map<UUID, Sinks.Many<ServerSentEvent<Notification>>> sinks = new ConcurrentHashMap<>();
-
-    /**
-     * Returns an SSE stream for the given tenant.
-     * Creates the sink if not already present.
-     */
-    public Flux<ServerSentEvent<Notification>> streamForTenant(UUID tenantId) {
-        Sinks.Many<ServerSentEvent<Notification>> sink = sinks.computeIfAbsent(tenantId,
-                id -> Sinks.many().multicast().onBackpressureBuffer(64, false));
-
-        return sink.asFlux()
-                .doOnCancel(() -> log.debug("SSE client disconnected for tenant {}", tenantId))
-                .doOnTerminate(() -> log.debug("SSE stream terminated for tenant {}", tenantId));
+    /** Un espace ouvert : l'organisation entière ({@code agence} vide) ou l'une de ses agences. */
+    private record Espace(UUID organisation, UUID agence) {
     }
 
-    /**
-     * Emits a notification to all connected clients of the given tenant.
-     */
-    public void emit(UUID tenantId, Notification notification) {
-        Sinks.Many<ServerSentEvent<Notification>> sink = sinks.get(tenantId);
-        if (sink != null) {
-            ServerSentEvent<Notification> event = ServerSentEvent.<Notification>builder()
-                    .id(notification.getId().toString())
-                    .event("notification")
-                    .data(notification)
-                    .build();
+    // One Sink per space. Multicast = multiple subscribers (multiple browser tabs)
+    private final Map<Espace, Sinks.Many<ServerSentEvent<Notification>>> sinks = new ConcurrentHashMap<>();
 
-            Sinks.EmitResult result = sink.tryEmitNext(event);
-            if (result.isFailure()) {
-                log.warn("Failed to emit SSE notification to tenant {}: {}", tenantId, result);
-            } else {
-                log.debug("SSE notification emitted to tenant {}: {}", tenantId, notification.getTitle());
-            }
+    /** SSE stream of an organization ({@code agence} null: everything) or of one of its agencies. */
+    public Flux<ServerSentEvent<Notification>> stream(UUID organisation, UUID agence) {
+        Espace espace = new Espace(organisation, agence);
+        return sinks.computeIfAbsent(espace, e -> Sinks.many().multicast().onBackpressureBuffer(64, false))
+                .asFlux()
+                .doOnCancel(() -> log.debug("SSE client disconnected for {}", espace))
+                .doOnTerminate(() -> log.debug("SSE stream terminated for {}", espace));
+    }
+
+    /** Emits to the organization's recap, and to the agency concerned when there is one. */
+    public void emit(UUID organisation, UUID agence, Notification notification) {
+        emettre(new Espace(organisation, null), notification);
+        if (agence != null) {
+            emettre(new Espace(organisation, agence), notification);
+        }
+    }
+
+    private void emettre(Espace espace, Notification notification) {
+        Sinks.Many<ServerSentEvent<Notification>> sink = sinks.get(espace);
+        if (sink == null) {
+            return;
+        }
+        Sinks.EmitResult result = sink.tryEmitNext(ServerSentEvent.<Notification>builder()
+                .id(notification.getId().toString())
+                .event("notification")
+                .data(notification)
+                .build());
+        if (result.isFailure()) {
+            log.warn("Failed to emit SSE notification to {}: {}", espace, result);
+        } else {
+            log.debug("SSE notification emitted to {}: {}", espace, notification.getTitle());
         }
     }
 }

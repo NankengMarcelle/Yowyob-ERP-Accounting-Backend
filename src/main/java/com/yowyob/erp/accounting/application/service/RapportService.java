@@ -37,6 +37,7 @@ public class RapportService implements RapportUseCase {
 
         private final CompteRepository compte_repository;
         private final DetailEcritureRepository detail_repository;
+        private final BalanceAgeeService balance_agee_service;
         private final RedisService redis_service;
         private final KafkaMessageService kafka_service;
         private final JournalAuditRepository audit_repository;
@@ -69,8 +70,7 @@ public class RapportService implements RapportUseCase {
                                                                                 BigDecimal solde = calculateAccountBalance(
                                                                                                 allDetails, compte);
                                                                                 compte.setSolde(solde);
-                                                                                return compte_repository.save(compte)
-                                                                                                .thenReturn(compte);
+                                                                                return enregistrerSolde(compte);
                                                                         })
                                                                         .collectList()
                                                                         .flatMap(comptes -> {
@@ -227,8 +227,7 @@ public class RapportService implements RapportUseCase {
                                                                                 BigDecimal solde = calculateAccountBalance(
                                                                                                 allDetails, compte);
                                                                                 compte.setSolde(solde);
-                                                                                return compte_repository.save(compte)
-                                                                                                .thenReturn(compte);
+                                                                                return enregistrerSolde(compte);
                                                                         })
                                                                         .collectList()
                                                                         .flatMap(comptes -> {
@@ -414,74 +413,11 @@ public class RapportService implements RapportUseCase {
                                                 }));
         }
 
-        /**
-         * Balance âgée OHADA : créances clients (41x) et dettes fournisseurs (40x)
-         * classées par ancienneté — 0-30j, 31-60j, 61-90j, >90j.
-         */
+        /** Balance âgée des clients (41) et des fournisseurs (40), à la date choisie ou aujourd'hui. */
         public Mono<com.yowyob.erp.accounting.infrastructure.web.dto.report.BalanceAgeeDto> generateBalanceAgee(
                         UUID organization_id, String date_reference_str) {
-                LocalDate dateRef = date_reference_str != null
-                        ? LocalDate.parse(date_reference_str) : LocalDate.now();
-
-                return detail_repository
-                        .findByOrganization_IdAndDateRange(organization_id,
-                                LocalDate.of(2000, 1, 1).atStartOfDay(),
-                                dateRef.plusDays(1).atStartOfDay())
-                        .collectList()
-                        .flatMap(allDetails -> compte_repository.findAllByOrganization_Id(organization_id)
-                                .filter(c -> c.getNo_compte() != null &&
-                                        (c.getNo_compte().startsWith("41") || c.getNo_compte().startsWith("40")))
-                                .collectList()
-                                .map(comptes -> {
-                                        List<com.yowyob.erp.accounting.infrastructure.web.dto.report.BalanceAgeeDto.LigneBalanceAgeeDto> lignesClients = new java.util.ArrayList<>();
-                                        List<com.yowyob.erp.accounting.infrastructure.web.dto.report.BalanceAgeeDto.LigneBalanceAgeeDto> lignesFournisseurs = new java.util.ArrayList<>();
-
-                                        for (Compte c : comptes) {
-                                                List<DetailEcriture> details = allDetails.stream()
-                                                        .filter(d -> c.getId().equals(d.getCompte_id()))
-                                                        .collect(java.util.stream.Collectors.toList());
-                                                if (details.isEmpty()) continue;
-
-                                                // Solde non lettré = dette/créance en cours
-                                                BigDecimal soldeTotal = calculateDebit(details, c)
-                                                        .subtract(calculateCredit(details, c));
-                                                if (soldeTotal.compareTo(BigDecimal.ZERO) == 0) continue;
-
-                                                // Répartition par ancienneté basée sur la date de la dernière écriture
-                                                BigDecimal t0_30 = BigDecimal.ZERO, t31_60 = BigDecimal.ZERO,
-                                                        t61_90 = BigDecimal.ZERO, sup90 = BigDecimal.ZERO;
-                                                for (DetailEcriture d : details) {
-                                                        if (d.getDate_ecriture() == null) continue;
-                                                        long age = java.time.temporal.ChronoUnit.DAYS.between(
-                                                                d.getDate_ecriture().toLocalDate(), dateRef);
-                                                        BigDecimal net = (d.getMontant_debit() != null ? d.getMontant_debit() : BigDecimal.ZERO)
-                                                                .subtract(d.getMontant_credit() != null ? d.getMontant_credit() : BigDecimal.ZERO);
-                                                        if (age <= 30) t0_30 = t0_30.add(net);
-                                                        else if (age <= 60) t31_60 = t31_60.add(net);
-                                                        else if (age <= 90) t61_90 = t61_90.add(net);
-                                                        else sup90 = sup90.add(net);
-                                                }
-
-                                                var ligne = com.yowyob.erp.accounting.infrastructure.web.dto.report.BalanceAgeeDto.LigneBalanceAgeeDto.builder()
-                                                        .noCompte(c.getNo_compte())
-                                                        .libelle(c.getLibelle())
-                                                        .soldeTotal(soldeTotal)
-                                                        .tranche0_30(t0_30)
-                                                        .tranche31_60(t31_60)
-                                                        .tranche61_90(t61_90)
-                                                        .tranches90Plus(sup90)
-                                                        .build();
-
-                                                if (c.getNo_compte().startsWith("41")) lignesClients.add(ligne);
-                                                else lignesFournisseurs.add(ligne);
-                                        }
-
-                                        return com.yowyob.erp.accounting.infrastructure.web.dto.report.BalanceAgeeDto.builder()
-                                                .dateReference(dateRef)
-                                                .clients(lignesClients)
-                                                .fournisseurs(lignesFournisseurs)
-                                                .build();
-                                }));
+                return balance_agee_service.calculer(organization_id,
+                                date_reference_str != null ? LocalDate.parse(date_reference_str) : LocalDate.now());
         }
 
         public Mono<com.yowyob.erp.accounting.infrastructure.web.dto.report.ExecutiveSummaryDto> generateExecutiveSummary(
@@ -869,5 +805,15 @@ public class RapportService implements RapportUseCase {
                                         kafka_service.sendAuditLog(auditDto, organization.getId(), action);
                                         return Mono.empty();
                                 });
+        }
+
+        /**
+         * Le solde enregistré est celui de l'organisation : une agence qui édite son bilan ne doit pas
+         * l'écraser avec le sien.
+         */
+        private Mono<Compte> enregistrerSolde(Compte compte) {
+                return ReactiveOrganizationContext.dansUneAgence()
+                                .flatMap(agence -> agence ? Mono.just(compte)
+                                                : compte_repository.save(compte).thenReturn(compte));
         }
 }

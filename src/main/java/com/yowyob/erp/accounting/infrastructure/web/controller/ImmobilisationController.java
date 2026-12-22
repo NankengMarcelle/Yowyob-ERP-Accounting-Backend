@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
 
@@ -88,8 +90,9 @@ public class ImmobilisationController {
 
     @PostMapping("/{id}/rebut")
     @Operation(summary = "Mettre une immobilisation au rebut")
-    public Mono<ResponseEntity<ApiResponseWrapper<ImmobilisationDto>>> rebut(@PathVariable UUID id) {
-        return immo_service.mettreAuRebut(id)
+    public Mono<ResponseEntity<ApiResponseWrapper<ImmobilisationDto>>> rebut(@PathVariable UUID id,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return immo_service.mettreAuRebut(id, date)
             .map(r -> ResponseEntity.ok(ApiResponseWrapper.success(r, "Immobilisation mise au rebut")));
     }
 
@@ -118,9 +121,10 @@ public class ImmobilisationController {
 
     @PostMapping("/post-depreciation")
     @Operation(summary = "Comptabiliser toutes les dotations aux amortissements d'un exercice")
-    public Mono<ResponseEntity<ApiResponseWrapper<Void>>> postDepreciation(@RequestParam UUID exerciceId) {
+    public Mono<ResponseEntity<ApiResponseWrapper<Integer>>> postDepreciation(@RequestParam UUID exerciceId) {
         return immo_service.comptabiliserAmortissements(exerciceId)
-            .then(Mono.just(ResponseEntity.ok(
-                ApiResponseWrapper.<Void>success(null, "Dotations aux amortissements comptabilisées"))));
+            .map(n -> ResponseEntity.ok(ApiResponseWrapper.success(n, n == 0
+                ? "Aucune dotation à comptabiliser pour cet exercice"
+                : n + " dotation(s) comptabilisée(s)")));
     }
 }

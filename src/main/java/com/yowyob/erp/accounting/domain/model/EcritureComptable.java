@@ -3,6 +3,7 @@ package com.yowyob.erp.accounting.domain.model;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.*;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.ReadOnlyProperty;
 import org.springframework.data.annotation.Transient;
 import org.springframework.data.relational.core.mapping.Table;
 import org.springframework.data.relational.core.mapping.Column;
@@ -32,6 +33,11 @@ public class EcritureComptable implements SettablePersistable<UUID> {
 
     @Column("organization_id")
     private UUID organizationId;
+
+    /** Agence qui a saisi la pièce : remplie par la base (migration 042), jamais par l'application. */
+    @ReadOnlyProperty
+    @Column("agence_id")
+    private UUID agenceId;
 
     @Column("journal_id")
     private UUID journal_id;

@@ -53,5 +53,7 @@
     <include file="changeset-039-fix-vente-paiement-templates.xml" relativeToChangelogFile="true"/>
     <include file="changeset-040-couts-produits-donnees-reelles.xml" relativeToChangelogFile="true"/>
     <include file="changeset-041-aligner-periodes-analytiques.xml" relativeToChangelogFile="true"/>
+    <include file="changeset-042-comptabilite-par-agence.xml" relativeToChangelogFile="true"/>
+    <include file="changeset-043-traitements-comptables.xml" relativeToChangelogFile="true"/>
 
 </databaseChangeLog>

@@ -19,7 +19,10 @@ public interface PaieUseCase {
     Mono<LignePaieDto> update(UUID id, LignePaieDto dto);
     Mono<Void> delete(UUID id);
     Mono<LignePaieDto> findById(UUID id);
+    Flux<LignePaieDto> findAll();
     Flux<LignePaieDto> findByExercice(UUID exerciceId);
     Flux<LignePaieDto> findByPeriode(UUID periodeId);
     Mono<LignePaieDto> comptabiliser(UUID id);
+    /** Passe l'écriture inverse et remet la paie en brouillon. */
+    Mono<LignePaieDto> annulerComptabilisation(UUID id);
 }

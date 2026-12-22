@@ -1,5 +1,6 @@
 package com.yowyob.erp.accounting.infrastructure.notification;
 
+import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
 import com.yowyob.erp.accounting.domain.model.Notification;
 import com.yowyob.erp.accounting.infrastructure.persistence.repository.NotificationRepository;
 import lombok.RequiredArgsConstructor;
@@ -32,12 +33,13 @@ public class InAppNotificationService {
                 .createdAt(LocalDateTime.now())
                 .build();
 
-        return repository.save(notification)
+        return Mono.deferContextual(ctx -> repository.save(notification)
                 .doOnSuccess(n -> {
                     log.info("In-App Notification created for user {}: {}", userId, title);
                     // Push real-time SSE event to all connected clients of this tenant
-                    sseBroker.emit(organizationId, n);
-                });
+                    sseBroker.emit(organizationId,
+                            ctx.getOrDefault(ReactiveOrganizationContext.AGENCY_ID_KEY, null), n);
+                }));
     }
 
     public Flux<Notification> getUnreadNotifications(UUID organizationId, String userId) {

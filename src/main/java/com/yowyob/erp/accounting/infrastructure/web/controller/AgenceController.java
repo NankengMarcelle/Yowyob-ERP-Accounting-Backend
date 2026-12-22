@@ -1,11 +1,15 @@
 package com.yowyob.erp.accounting.infrastructure.web.controller;
 
+import com.yowyob.erp.accounting.application.service.ComptabiliteAgenceService;
 import com.yowyob.erp.accounting.infrastructure.web.dto.AgenceDto;
+import com.yowyob.erp.accounting.infrastructure.web.dto.RecapitulatifAgenceDto;
+import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
 import com.yowyob.erp.accounting.domain.port.in.AgenceUseCase;
 import com.yowyob.erp.shared.infrastructure.dto.ApiResponseWrapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -15,9 +19,11 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Mono;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
 
@@ -34,6 +40,18 @@ import java.util.UUID;
 public class AgenceController {
 
     private final AgenceUseCase agence_service;
+    private final ComptabiliteAgenceService comptabilite_agence_service;
+
+    @GetMapping("/recapitulatif")
+    @Operation(summary = "Totaux comptables par agence (espace de l'organisation)")
+    public Mono<ResponseEntity<ApiResponseWrapper<List<RecapitulatifAgenceDto>>>> recapitulatif(
+            @RequestParam(name = "dateDebut", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate dateDebut,
+            @RequestParam(name = "dateFin", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate dateFin) {
+        return ReactiveOrganizationContext.getOrganizationId()
+                .flatMap(organisation -> comptabilite_agence_service
+                        .recapitulatif(organisation, dateDebut, dateFin).collectList())
+                .map(lignes -> ResponseEntity.ok(ApiResponseWrapper.success(lignes, "Récapitulatif par agence")));
+    }
 
     @PostMapping
     @Operation(summary = "Create a new agency")

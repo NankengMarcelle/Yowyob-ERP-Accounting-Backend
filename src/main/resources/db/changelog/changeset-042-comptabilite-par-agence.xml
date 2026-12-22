@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.15.xsd">
+
+    <!--
+        Comptabilité par agence.
+
+        Le plan, les comptes, les journaux, les exercices et les périodes restent communs à
+        l'organisation. Les opérations (pièces, brouillards, immobilisations, paie, budgets…)
+        appartiennent à l'agence qui les saisit.
+
+        AgenceConnectionFactory pose l'agence de la requête dans le réglage de session
+        app.agence_id. À partir de là, PostgreSQL fait le tri lui-même :
+          - agence posée    : la colonne se remplit seule et seules les lignes de l'agence sont visibles ;
+          - aucune agence   : toutes les lignes sont visibles (récapitulatif de l'organisation).
+        Les requêtes SQL existantes n'ont donc pas à connaître l'agence.
+
+        Les lignes antérieures restent sans agence : elles n'apparaissent que dans le récapitulatif.
+    -->
+    <changeSet id="042-agence-colonnes" author="yowyob">
+        <sql splitStatements="false">
+            CREATE FUNCTION agence_courante() RETURNS uuid LANGUAGE sql STABLE AS
+            $$ SELECT NULLIF(current_setting('app.agence_id', true), '')::uuid $$;
+        </sql>
+        <sql>
+            ALTER TABLE ecritures_comptables ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE details_ecritures ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE brouillards_comptables ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE immobilisations ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE amortissements_lignes ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE releve_bancaire ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE lignes_paie ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE regularisations_comptables ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE declaration_fiscale ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE transaction ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE journal_audit ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE notifications ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE budgets ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE budget_lignes_comptes ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE budget_axes ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE ecritures_analytiques ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE lignes_imputation ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE charges_analytiques ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE charges_ventilees ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE ventilations_charge ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE lignes_concordance ADD COLUMN agence_id UUID DEFAULT agence_courante();
+            ALTER TABLE couts_produits ADD COLUMN agence_id UUID DEFAULT agence_courante();
+        </sql>
+        <sql>
+            CREATE INDEX idx_ecritures_comptables_agence ON ecritures_comptables (agence_id);
+            CREATE INDEX idx_details_ecritures_agence ON details_ecritures (agence_id);
+            CREATE INDEX idx_brouillards_comptables_agence ON brouillards_comptables (agence_id);
+            CREATE INDEX idx_immobilisations_agence ON immobilisations (agence_id);
+            CREATE INDEX idx_amortissements_lignes_agence ON amortissements_lignes (agence_id);
+            CREATE INDEX idx_releve_bancaire_agence ON releve_bancaire (agence_id);
+            CREATE INDEX idx_lignes_paie_agence ON lignes_paie (agence_id);
+            CREATE INDEX idx_regularisations_comptables_agence ON regularisations_comptables (agence_id);
+            CREATE INDEX idx_declaration_fiscale_agence ON declaration_fiscale (agence_id);
+            CREATE INDEX idx_transaction_agence ON transaction (agence_id);
+            CREATE INDEX idx_journal_audit_agence ON journal_audit (agence_id);
+            CREATE INDEX idx_notifications_agence ON notifications (agence_id);
+            CREATE INDEX idx_budgets_agence ON budgets (agence_id);
+            CREATE INDEX idx_budget_lignes_comptes_agence ON budget_lignes_comptes (agence_id);
+            CREATE INDEX idx_budget_axes_agence ON budget_axes (agence_id);
+            CREATE INDEX idx_ecritures_analytiques_agence ON ecritures_analytiques (agence_id);
+            CREATE INDEX idx_lignes_imputation_agence ON lignes_imputation (agence_id);
+            CREATE INDEX idx_charges_analytiques_agence ON charges_analytiques (agence_id);
+            CREATE INDEX idx_charges_ventilees_agence ON charges_ventilees (agence_id);
+            CREATE INDEX idx_ventilations_charge_agence ON ventilations_charge (agence_id);
+            CREATE INDEX idx_lignes_concordance_agence ON lignes_concordance (agence_id);
+            CREATE INDEX idx_couts_produits_agence ON couts_produits (agence_id);
+        </sql>
+        <sql>
+            DROP INDEX IF EXISTS idx_couts_produits_code_periode;
+            CREATE UNIQUE INDEX idx_couts_produits_code_periode ON couts_produits
+                (organization_id, produit_code, periode_id,
+                 COALESCE(agence_id, '00000000-0000-0000-0000-000000000000'::uuid));
+        </sql>
+        <rollback/>
+    </changeSet>
+
+    <!-- Une ligne suit toujours l'agence de sa pièce, quel que soit l'espace où on l'ajoute. -->
+    <changeSet id="042-agence-rattachement" author="yowyob">
+        <sql splitStatements="false">
+            CREATE FUNCTION agence_du_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                v_parent uuid;
+                v_agence uuid;
+                v_lignes integer;
+            BEGIN
+                EXECUTE format('SELECT ($1).%I', TG_ARGV[1]) INTO v_parent USING NEW;
+                IF v_parent IS NULL THEN
+                    RETURN NEW;
+                END IF;
+                EXECUTE format('SELECT agence_id FROM %I WHERE id = $1', TG_ARGV[0]) INTO v_agence USING v_parent;
+                GET DIAGNOSTICS v_lignes = ROW_COUNT;
+                IF v_lignes = 0 THEN
+                    -- Hors espace d'agence, la clé étrangère signale elle-même un parent inexistant.
+                    IF agence_courante() IS NOT NULL THEN
+                        RAISE EXCEPTION 'Cet élément appartient à une autre agence ou à l''organisation'
+                            USING ERRCODE = 'insufficient_privilege';
+                    END IF;
+                    RETURN NEW;
+                END IF;
+                NEW.agence_id := v_agence;
+                RETURN NEW;
+            END $$;
+        </sql>
+        <!--
+            Pièce créée depuis le récapitulatif, ou la nuit par une tâche automatique, à partir d'un
+            élément d'agence (brouillard validé, extourne, amortissement, paie) : elle revient à cette agence.
+        -->
+        <sql splitStatements="false">
+            CREATE FUNCTION agence_vers_piece() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                v_colonne text;
+                v_piece uuid;
+            BEGIN
+                IF NEW.agence_id IS NULL THEN
+                    RETURN NULL;
+                END IF;
+                FOREACH v_colonne IN ARRAY TG_ARGV LOOP
+                    EXECUTE format('SELECT ($1).%I', v_colonne) INTO v_piece USING NEW;
+                    IF v_piece IS NOT NULL THEN
+                        UPDATE ecritures_comptables SET agence_id = NEW.agence_id
+                            WHERE id = v_piece AND agence_id IS NULL;
+                        IF FOUND THEN
+                            UPDATE details_ecritures SET agence_id = NEW.agence_id WHERE ecriture_id = v_piece;
+                            UPDATE journal_audit SET agence_id = NEW.agence_id WHERE ecriture_id = v_piece;
+                        END IF;
+                    END IF;
+                END LOOP;
+                RETURN NULL;
+            END $$;
+        </sql>
+        <sql>
+            CREATE TRIGGER trg_details_ecritures_agence_parent BEFORE INSERT OR UPDATE OF ecriture_id ON details_ecritures
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('ecritures_comptables', 'ecriture_id');
+            CREATE TRIGGER trg_journal_audit_agence_parent BEFORE INSERT OR UPDATE OF ecriture_id ON journal_audit
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('ecritures_comptables', 'ecriture_id');
+            CREATE TRIGGER trg_ecritures_analytiques_agence_parent BEFORE INSERT OR UPDATE OF ecriture_cg_ref ON ecritures_analytiques
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('ecritures_comptables', 'ecriture_cg_ref');
+            CREATE TRIGGER trg_amortissements_lignes_agence_parent BEFORE INSERT OR UPDATE OF immo_id ON amortissements_lignes
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('immobilisations', 'immo_id');
+            CREATE TRIGGER trg_budget_lignes_comptes_agence_parent BEFORE INSERT OR UPDATE OF budget_id ON budget_lignes_comptes
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('budgets', 'budget_id');
+            CREATE TRIGGER trg_budget_axes_agence_parent BEFORE INSERT OR UPDATE OF budget_id ON budget_axes
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('budgets', 'budget_id');
+            CREATE TRIGGER trg_lignes_imputation_agence_parent BEFORE INSERT OR UPDATE OF ecriture_id ON lignes_imputation
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('ecritures_analytiques', 'ecriture_id');
+            CREATE TRIGGER trg_ventilations_charge_agence_parent BEFORE INSERT OR UPDATE OF charge_ventilee_id ON ventilations_charge
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('charges_ventilees', 'charge_ventilee_id');
+            CREATE TRIGGER trg_lignes_concordance_agence_parent BEFORE INSERT OR UPDATE OF charge_ventilee_id ON lignes_concordance
+                FOR EACH ROW EXECUTE FUNCTION agence_du_parent('charges_ventilees', 'charge_ventilee_id');
+            CREATE TRIGGER trg_brouillards_comptables_agence_piece AFTER INSERT OR UPDATE OF ecriture_id ON brouillards_comptables
+                FOR EACH ROW EXECUTE FUNCTION agence_vers_piece('ecriture_id');
+            CREATE TRIGGER trg_lignes_paie_agence_piece AFTER INSERT OR UPDATE OF ecriture_id ON lignes_paie
+                FOR EACH ROW EXECUTE FUNCTION agence_vers_piece('ecriture_id');
+            CREATE TRIGGER trg_amortissements_lignes_agence_piece AFTER INSERT OR UPDATE OF ecriture_id ON amortissements_lignes
+                FOR EACH ROW EXECUTE FUNCTION agence_vers_piece('ecriture_id');
+            CREATE TRIGGER trg_transaction_agence_piece AFTER INSERT OR UPDATE OF ecriture_comptable_id ON transaction
+                FOR EACH ROW EXECUTE FUNCTION agence_vers_piece('ecriture_comptable_id');
+            CREATE TRIGGER trg_regularisations_comptables_agence_piece AFTER INSERT OR UPDATE OF ecriture_initiale_id, ecriture_extourne_id ON regularisations_comptables
+                FOR EACH ROW EXECUTE FUNCTION agence_vers_piece('ecriture_initiale_id', 'ecriture_extourne_id');
+        </sql>
+        <rollback/>
+    </changeSet>
+
+    <changeSet id="042-agence-isolation" author="yowyob">
+        <sql>
+            ALTER TABLE ecritures_comptables ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON ecritures_comptables
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE details_ecritures ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON details_ecritures
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE brouillards_comptables ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON brouillards_comptables
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE immobilisations ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON immobilisations
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE amortissements_lignes ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON amortissements_lignes
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE releve_bancaire ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON releve_bancaire
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE lignes_paie ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON lignes_paie
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE regularisations_comptables ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON regularisations_comptables
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE declaration_fiscale ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON declaration_fiscale
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE transaction ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON transaction
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE journal_audit ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON journal_audit
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON notifications
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE budgets ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON budgets
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE budget_lignes_comptes ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON budget_lignes_comptes
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE budget_axes ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON budget_axes
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE ecritures_analytiques ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON ecritures_analytiques
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE lignes_imputation ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON lignes_imputation
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE charges_analytiques ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON charges_analytiques
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE charges_ventilees ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON charges_ventilees
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE ventilations_charge ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON ventilations_charge
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE lignes_concordance ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON lignes_concordance
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+            ALTER TABLE couts_produits ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY agence_isolation ON couts_produits
+                USING ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()))
+                WITH CHECK ((SELECT agence_courante()) IS NULL OR agence_id = (SELECT agence_courante()));
+        </sql>
+        <!--
+            PostgreSQL n'applique pas ces règles au super-utilisateur ni, par défaut, au propriétaire
+            des tables. L'application prend donc le rôle restreint compta_agence dans l'espace d'une
+            agence. Si elle n'a pas le droit de créer ce rôle, les règles sont imposées au propriétaire
+            (dans ce cas, une sauvegarde faite avec ce même compte demande pg_dump avec
+            l'option enable-row-security).
+        -->
+        <sql splitStatements="false">
+            DO $$
+            DECLARE
+                v_table text;
+            BEGIN
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'compta_agence') THEN
+                        CREATE ROLE compta_agence NOLOGIN;
+                    END IF;
+                    EXECUTE format('GRANT compta_agence TO %I', current_user);
+                    EXECUTE format('GRANT USAGE ON SCHEMA %I TO compta_agence', current_schema());
+                    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO compta_agence',
+                        current_schema());
+                    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO compta_agence',
+                        current_schema());
+                    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO compta_agence',
+                        current_schema());
+                    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT USAGE, SELECT ON SEQUENCES TO compta_agence',
+                        current_schema());
+                EXCEPTION WHEN insufficient_privilege THEN
+                    FOREACH v_table IN ARRAY ARRAY['ecritures_comptables', 'details_ecritures', 'brouillards_comptables', 'immobilisations', 'amortissements_lignes', 'releve_bancaire', 'lignes_paie', 'regularisations_comptables', 'declaration_fiscale', 'transaction', 'journal_audit', 'notifications', 'budgets', 'budget_lignes_comptes', 'budget_axes', 'ecritures_analytiques', 'lignes_imputation', 'charges_analytiques', 'charges_ventilees', 'ventilations_charge', 'lignes_concordance', 'couts_produits'] LOOP
+                        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', v_table);
+                    END LOOP;
+                END;
+            END $$;
+        </sql>
+        <rollback/>
+    </changeSet>
+</databaseChangeLog>

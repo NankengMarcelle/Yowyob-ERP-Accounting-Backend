@@ -17,7 +17,7 @@ public class LignePaieDto {
 
     private UUID id;
 
-    @NotNull(message = "L'exercice est obligatoire")
+    /** Déduit du mois de paie par le serveur. */
     private UUID exerciceId;
 
     private UUID periodeId;

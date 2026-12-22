@@ -12,6 +12,7 @@ import org.springframework.data.relational.core.mapping.Column;
 import jakarta.validation.constraints.Size;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
@@ -63,7 +64,7 @@ public class DetailEcriture implements SettablePersistable<UUID> {
     private Boolean lettree = false;
 
     @Column("date_lettrage")
-    private LocalDateTime date_lettrage;
+    private LocalDate date_lettrage;
 
     @Column("pointee")
     @Builder.Default

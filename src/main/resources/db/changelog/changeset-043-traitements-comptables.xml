@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                   http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+
+    <!--
+        Rapprochement bancaire, lettrage, immobilisations, déclarations : colonnes manquantes ou
+        trop étroites qui faisaient échouer l'enregistrement.
+    -->
+    <changeSet id="043-traitements-comptables" author="yowyob">
+        <sql>
+            -- L'exercice d'une annuité future n'existe pas encore : il est renseigné à la comptabilisation.
+            ALTER TABLE amortissements_lignes ALTER COLUMN exercice_id DROP NOT NULL;
+            ALTER TABLE amortissements_lignes ALTER COLUMN taux TYPE NUMERIC(9, 4);
+
+            -- Sortie du bien (cession ou mise au rebut).
+            ALTER TABLE immobilisations ADD COLUMN date_sortie DATE;
+            ALTER TABLE immobilisations ADD COLUMN prix_cession NUMERIC(18, 2);
+            ALTER TABLE immobilisations ADD COLUMN ecriture_sortie_id UUID REFERENCES ecritures_comptables (id);
+
+            -- « FRAIS BANCAIRES » ne tenait pas dans 10 caractères.
+            ALTER TABLE releve_bancaire ALTER COLUMN categorie TYPE VARCHAR(30);
+            CREATE INDEX idx_releve_bancaire_compte ON releve_bancaire (organization_id, compte_id, rapproche);
+
+            -- Code commun aux lignes lettrées ensemble. Les anciens lettrages n'en avaient pas.
+            ALTER TABLE details_ecritures ADD COLUMN code_lettrage VARCHAR(20);
+            UPDATE details_ecritures SET code_lettrage = 'ANCIEN' WHERE lettree = true;
+            CREATE INDEX idx_details_ecritures_lettrage ON details_ecritures (organization_id, compte_id, code_lettrage);
+            CREATE SEQUENCE lettrage_seq;
+
+            ALTER TABLE declaration_fiscale ALTER COLUMN notes TYPE TEXT;
+        </sql>
+        <rollback/>
+    </changeSet>
+</databaseChangeLog>

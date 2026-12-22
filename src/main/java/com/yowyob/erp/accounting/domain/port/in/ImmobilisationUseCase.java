@@ -27,9 +27,10 @@ public interface ImmobilisationUseCase {
     Mono<ImmobilisationDto> update(UUID id, ImmobilisationDto dto);
     Mono<Void> delete(UUID id);
     Mono<ImmobilisationDto> ceder(UUID id, ImmobilisationDto dto);
-    Mono<ImmobilisationDto> mettreAuRebut(UUID id);
+    Mono<ImmobilisationDto> mettreAuRebut(UUID id, java.time.LocalDate date);
     Flux<AmortissementLigneDto> getTableauAmortissement(UUID id);
     Mono<Void> genererTableauAmortissement(UUID immoId);
     Mono<Void> genererTableauAmortissementUnitesProduction(UUID immoId, List<BigDecimal> unitesByYear);
-    Mono<Void> comptabiliserAmortissements(UUID exerciceId);
+    /** Retourne le nombre de dotations enregistrées. */
+    Mono<Integer> comptabiliserAmortissements(UUID exerciceId);
 }

@@ -24,6 +24,9 @@ import java.util.UUID;
  *       the data (accounts, entries, drafts…).</li>
  *   <li><b>Tenant</b> ({@code X-Tenant-Id} header): the platform customer the organization belongs
  *       to. Also carried by the kernel JWT {@code tid} claim.</li>
+ *   <li><b>Agency</b> ({@code X-Agency-Id} header, or {@code agencyId} query param for SSE):
+ *       optional. Present in an agency's own space, absent in the organization's recap. Whether the
+ *       caller may open that agency is decided by {@code JwtAuthenticationFilter}.</li>
  * </ul>
  *
  * <p>When no organization can be resolved, the behaviour depends on
@@ -42,6 +45,9 @@ public class OrganizationWebFilter implements WebFilter {
 
     @Value("${app.organization.tenant-header-name:X-Tenant-Id}")
     private String tenantHeaderName;
+
+    @Value("${app.organization.agency-header-name:X-Agency-Id}")
+    private String agencyHeaderName;
 
     @Value("${app.organization.default-organization:4e177ff2-89b8-4d24-926a-5763dfa1b19a}")
     private String defaultOrganizationId;
@@ -75,13 +81,23 @@ public class OrganizationWebFilter implements WebFilter {
                 request.getQueryParams().getFirst("organizationId"));
         UUID organizationId = parseUuid(orgRaw);
 
+        String agencyRaw = firstNonBlank(
+                request.getHeaders().getFirst(agencyHeaderName),
+                request.getQueryParams().getFirst("agencyId"));
+        UUID agencyId = parseUuid(agencyRaw);
+        // Une agence illisible ne doit jamais ouvrir, à la place, le récapitulatif de l'organisation.
+        if (agencyRaw != null && agencyId == null && !isExempt(request)) {
+            exchange.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+            return exchange.getResponse().setComplete();
+        }
+
         // No explicit organization resolved.
         if (organizationId == null) {
             // CORS preflight (OPTIONS) never carries custom headers, and infrastructure paths
             // (auth, health, docs…) don't need an organization — let them through.
             if (org.springframework.http.HttpMethod.OPTIONS.equals(request.getMethod())
                     || isExempt(request)) {
-                return writeContext(chain.filter(exchange), null, tenantId);
+                return writeContext(chain.filter(exchange), null, tenantId, null);
             }
             if (requireExplicit) {
                 log.warn("Rejected {} {}: no organization context ({} header / organizationId param) "
@@ -97,10 +113,10 @@ public class OrganizationWebFilter implements WebFilter {
         }
 
         log.trace("Context resolved: organizationId={} tenantId={}", organizationId, tenantId);
-        return writeContext(chain.filter(exchange), organizationId, tenantId);
+        return writeContext(chain.filter(exchange), organizationId, tenantId, agencyId);
     }
 
-    private Mono<Void> writeContext(Mono<Void> downstream, UUID organizationId, UUID tenantId) {
+    private Mono<Void> writeContext(Mono<Void> downstream, UUID organizationId, UUID tenantId, UUID agencyId) {
         return downstream.contextWrite(ctx -> {
             Context c = ctx;
             if (organizationId != null) {
@@ -108,6 +124,9 @@ public class OrganizationWebFilter implements WebFilter {
             }
             if (tenantId != null) {
                 c = c.put(ReactiveOrganizationContext.TENANT_ID_KEY, tenantId);
+            }
+            if (agencyId != null) {
+                c = c.put(ReactiveOrganizationContext.AGENCY_ID_KEY, agencyId);
             }
             return c;
         });

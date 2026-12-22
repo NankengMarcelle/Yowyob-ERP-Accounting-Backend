@@ -38,6 +38,7 @@ public class CompteService implements CompteUseCase {
         private final ReactiveRedisTemplate<String, Object> redis_template;
         private final JournalAuditRepository audit_repository;
         private final KafkaMessageService kafka_service;
+        private final ComptabiliteAgenceService agence_service;
 
         private static final String CACHE_PREFIX = "compte:solde:";
         private static final String CACHE_ALL_PREFIX = "compte:all:";
@@ -93,8 +94,17 @@ public class CompteService implements CompteUseCase {
         /**
          * Finds all accounts for a organization.
          */
-        @SuppressWarnings("unchecked")
         public Flux<CompteDto> findAllByOrganization(UUID organization_id) {
+                Flux<CompteDto> depuis_la_base = compte_repository.findAllByOrganization_Id(organization_id)
+                                .map(this::mapToDto);
+                // Le cache est celui de l'organisation : ses soldes ne sont pas ceux d'une agence.
+                return ReactiveOrganizationContext.dansUneAgence().flatMapMany(agence -> agence
+                                ? agence_service.avecSoldesDeLEspace(organization_id, depuis_la_base)
+                                : findAllAvecCache(organization_id));
+        }
+
+        @SuppressWarnings("unchecked")
+        private Flux<CompteDto> findAllAvecCache(UUID organization_id) {
                 String cache_key = CACHE_ALL_PREFIX + organization_id;
 
                 return redis_template.opsForValue().get(cache_key)
@@ -113,6 +123,17 @@ public class CompteService implements CompteUseCase {
          * Finds an account by ID and organization ID.
          */
         public Mono<CompteDto> findById(UUID organization_id, UUID id) {
+                return ReactiveOrganizationContext.dansUneAgence().flatMap(agence -> agence
+                                ? agence_service.avecSoldesDeLEspace(organization_id,
+                                                compte_repository.findByOrganization_IdAndId(organization_id, id)
+                                                                .map(this::mapToDto).flux())
+                                                .next()
+                                                .switchIfEmpty(Mono.error(new ResourceNotFoundException(
+                                                                "Accounting account", id.toString())))
+                                : findByIdAvecCache(organization_id, id));
+        }
+
+        private Mono<CompteDto> findByIdAvecCache(UUID organization_id, UUID id) {
                 return compte_repository.findByOrganization_IdAndId(organization_id, id)
                                 .switchIfEmpty(Mono.error(
                                                 new ResourceNotFoundException("Accounting account", id.toString())))
@@ -143,9 +164,9 @@ public class CompteService implements CompteUseCase {
          * Finds accounts by account number. Matches exactly or by prefix.
          */
         public Flux<CompteDto> findByNoCompte(UUID organization_id, String no_compte) {
-                return compte_repository.findByOrganization_IdAndNo_compte(organization_id, no_compte)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findByOrganization_IdAndNo_compte(organization_id, no_compte)
                                 .map(this::mapToDto)
-                                .flux();
+                                .flux());
         }
 
         /**
@@ -153,10 +174,10 @@ public class CompteService implements CompteUseCase {
          */
         public Flux<CompteDto> getClientAccounts(UUID organization_id) {
                 log.debug("Retrieving client accounts for organization {}", organization_id);
-                return compte_repository.findAllByOrganization_Id(organization_id)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findAllByOrganization_Id(organization_id)
                                 .filter(compte -> compte.getNo_compte() != null
                                                 && compte.getNo_compte().startsWith("411"))
-                                .map(this::mapToDto);
+                                .map(this::mapToDto));
         }
 
         /**
@@ -164,10 +185,10 @@ public class CompteService implements CompteUseCase {
          */
         public Flux<CompteDto> getSupplierAccounts(UUID organization_id) {
                 log.debug("Retrieving supplier accounts for organization {}", organization_id);
-                return compte_repository.findAllByOrganization_Id(organization_id)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findAllByOrganization_Id(organization_id)
                                 .filter(compte -> compte.getNo_compte() != null
                                                 && compte.getNo_compte().startsWith("401"))
-                                .map(this::mapToDto);
+                                .map(this::mapToDto));
         }
 
         /**
@@ -175,10 +196,10 @@ public class CompteService implements CompteUseCase {
          */
         public Flux<CompteDto> getBankAccounts(UUID organization_id) {
                 log.debug("Retrieving bank accounts for organization {}", organization_id);
-                return compte_repository.findAllByOrganization_Id(organization_id)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findAllByOrganization_Id(organization_id)
                                 .filter(compte -> compte.getNo_compte() != null
                                                 && compte.getNo_compte().startsWith("521"))
-                                .map(this::mapToDto);
+                                .map(this::mapToDto));
         }
 
         /**
@@ -186,10 +207,10 @@ public class CompteService implements CompteUseCase {
          */
         public Flux<CompteDto> getCashAccounts(UUID organization_id) {
                 log.debug("Retrieving cash accounts for organization {}", organization_id);
-                return compte_repository.findAllByOrganization_Id(organization_id)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findAllByOrganization_Id(organization_id)
                                 .filter(compte -> compte.getNo_compte() != null
                                                 && compte.getNo_compte().startsWith("571"))
-                                .map(this::mapToDto);
+                                .map(this::mapToDto));
         }
 
         /**
@@ -197,9 +218,9 @@ public class CompteService implements CompteUseCase {
          */
         public Flux<CompteDto> getAccountsByType(UUID organization_id, String type) {
                 log.debug("Retrieving {} accounts for organization {}", type, organization_id);
-                return compte_repository.findAllByOrganization_Id(organization_id)
+                return agence_service.avecSoldesDeLEspace(organization_id, compte_repository.findAllByOrganization_Id(organization_id)
                                 .filter(compte -> type.equalsIgnoreCase(compte.getType_compte()))
-                                .map(this::mapToDto);
+                                .map(this::mapToDto));
         }
 
         /**

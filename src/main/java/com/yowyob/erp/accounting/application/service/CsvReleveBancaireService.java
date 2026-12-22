@@ -1,179 +1,234 @@
 package com.yowyob.erp.accounting.application.service;
 
-import com.yowyob.erp.accounting.domain.model.ReleveBancaire;
-
-import org.springframework.core.io.buffer.DataBufferUtils;
-import org.springframework.http.codec.multipart.FilePart;
-import org.springframework.stereotype.Service;
-import reactor.core.publisher.Mono;
-
-import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
-import java.io.InputStreamReader;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import org.springframework.stereotype.Service;
+
+import com.yowyob.erp.shared.domain.exception.BusinessException;
 
 /**
- * Service for parsing CSV bank statements reactively.
+ * Lecture d'un relevé de banque au format CSV.
+ *
+ * <p>Les colonnes sont reconnues par leur titre (date, libellé, débit et crédit, ou un seul montant
+ * signé) : chaque banque a sa propre présentation. Une ligne illisible est signalée, jamais devinée.</p>
  */
 @Service
 public class CsvReleveBancaireService {
 
-    private static final List<DateTimeFormatter> DATE_FORMATS = List.of(
-            DateTimeFormatter.ofPattern("dd/MM/yyyy"),
-            DateTimeFormatter.ofPattern("dd-MM-yyyy"),
-            DateTimeFormatter.ofPattern("yyyy-MM-dd"),
-            DateTimeFormatter.ofPattern("dd.MM.yyyy"),
-            new DateTimeFormatterBuilder()
-                    .parseCaseInsensitive()
-                    .appendPattern("dd MMM yyyy")
-                    .toFormatter(Locale.FRENCH),
-            new DateTimeFormatterBuilder()
-                    .parseCaseInsensitive()
-                    .appendPattern("dd MMMM yyyy")
-                    .toFormatter(Locale.FRENCH));
+    private static final List<DateTimeFormatter> DATES = List.of(format("d/M/uuuu"), format("d-M-uuuu"),
+        format("d.M.uuuu"), format("uuuu-M-d"), format("d/M/uu"), format("d MMM uuuu"), format("d MMMM uuuu"));
 
-    /**
-     * Parses a bank statement from a reactive multipart FilePart.
-     *
-     * @param file the uploaded FilePart
-     * @return a Mono containing the list of parsed bank operations
-     */
-    public Mono<List<ReleveBancaire>> parseReleveBancaire(FilePart file) {
-        return DataBufferUtils.join(file.content())
-                .map(dataBuffer -> {
-                    byte[] bytes = new byte[dataBuffer.readableByteCount()];
-                    dataBuffer.read(bytes);
-                    DataBufferUtils.release(dataBuffer);
-                    return bytes;
-                })
-                .flatMap(bytes -> Mono.fromCallable(() -> parseCsvBytes(bytes)));
+    /** Opération lue ; {@code credit} : l'argent entre sur le compte. */
+    public record Operation(LocalDate date, LocalDate dateValeur, String libelle, String reference, BigDecimal montant,
+            boolean credit, String categorie) {
     }
 
-    private List<ReleveBancaire> parseCsvBytes(byte[] bytes) throws Exception {
-        List<ReleveBancaire> operations = new ArrayList<>();
-        UUID organizationId = null;
+    public record Releve(List<Operation> operations, List<String> rejets) {
+    }
 
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8))) {
-            String line;
-            boolean firstLine = true;
+    private record Colonnes(int date, int dateValeur, int libelle, int reference, int montant, int debit, int credit) {
+    }
 
-            while ((line = br.readLine()) != null) {
-                if (firstLine) {
-                    firstLine = false;
-                    continue;
+    public Releve lire(byte[] contenu) {
+        List<String> lignes = decoder(contenu).lines().filter(l -> !l.isBlank()).toList();
+        for (int i = 0; i < Math.min(lignes.size(), 30); i++) {
+            char separateur = separateur(lignes.get(i));
+            Colonnes colonnes = colonnes(decouper(lignes.get(i), separateur));
+            if (colonnes != null) {
+                return operations(lignes.subList(i + 1, lignes.size()), separateur, colonnes, i + 2);
+            }
+        }
+        throw new BusinessException("Colonnes non reconnues. Le fichier CSV doit avoir une ligne de titres avec : "
+            + "Date, Libellé, puis Débit et Crédit (ou Montant).");
+    }
+
+    private Releve operations(List<String> lignes, char separateur, Colonnes c, int premiereLigne) {
+        List<Operation> operations = new ArrayList<>();
+        List<String> rejets = new ArrayList<>();
+        for (int i = 0; i < lignes.size(); i++) {
+            List<String> cellules = decouper(lignes.get(i), separateur);
+            LocalDate date = date(cellule(cellules, c.date()));
+            BigDecimal montant = c.montant() >= 0 ? nombre(cellule(cellules, c.montant()))
+                : soustraire(nombre(cellule(cellules, c.credit())), nombre(cellule(cellules, c.debit())));
+            String libelle = cellule(cellules, c.libelle()).replaceAll("\\s+", " ").trim();
+            if (date == null || montant == null || montant.signum() == 0 || libelle.isEmpty()) {
+                // Les lignes de solde ou de total n'ont pas de date : on les signale sans bloquer l'import.
+                rejets.add("Ligne " + (premiereLigne + i) + " : " + (date == null ? "date illisible"
+                    : libelle.isEmpty() ? "libellé absent" : "montant illisible"));
+                continue;
+            }
+            operations.add(new Operation(date, date(cellule(cellules, c.dateValeur())), court(libelle),
+                court(cellule(cellules, c.reference())), montant.abs(), montant.signum() > 0, categorie(libelle)));
+        }
+        return new Releve(operations, rejets);
+    }
+
+    private static Colonnes colonnes(List<String> titres) {
+        int date = -1, valeur = -1, libelle = -1, reference = -1, montant = -1, debit = -1, credit = -1;
+        for (int i = 0; i < titres.size(); i++) {
+            String t = sansAccent(titres.get(i));
+            if (t.contains("date") && t.contains("valeur") || t.equals("valeur")) {
+                valeur = valeur < 0 ? i : valeur;
+            } else if (t.contains("date")) {
+                date = date < 0 ? i : date;
+            } else if (t.contains("debit") || t.contains("retrait")) {
+                debit = debit < 0 ? i : debit;
+            } else if (t.contains("credit") || t.contains("versement")) {
+                credit = credit < 0 ? i : credit;
+            } else if (t.contains("montant") || t.contains("amount")) {
+                montant = montant < 0 ? i : montant;
+            } else if (t.contains("libell") || t.contains("description") || t.contains("motif")
+                || t.contains("intitul") || t.equals("operation")) {
+                libelle = libelle < 0 ? i : libelle;
+            } else if (t.contains("ref") || t.contains("piece") || t.contains("cheque")) {
+                reference = reference < 0 ? i : reference;
+            }
+        }
+        boolean montants = montant >= 0 || debit >= 0 && credit >= 0;
+        return date >= 0 && libelle >= 0 && montants
+            ? new Colonnes(date, valeur, libelle, reference, debit >= 0 && credit >= 0 ? -1 : montant, debit, credit)
+            : null;
+    }
+
+    private static char separateur(String ligne) {
+        char choisi = ';';
+        long max = 0;
+        for (char s : new char[] { ';', '\t', '|', ',' }) {
+            long n = ligne.chars().filter(c -> c == s).count();
+            if (n > max) {
+                max = n;
+                choisi = s;
+            }
+        }
+        return choisi;
+    }
+
+    /** Découpe une ligne en tenant compte des guillemets : {@code "1,500.00"} reste un seul montant. */
+    private static List<String> decouper(String ligne, char separateur) {
+        List<String> cellules = new ArrayList<>();
+        StringBuilder cellule = new StringBuilder();
+        boolean guillemets = false;
+        for (int i = 0; i < ligne.length(); i++) {
+            char c = ligne.charAt(i);
+            if (c == '"') {
+                if (guillemets && i + 1 < ligne.length() && ligne.charAt(i + 1) == '"') {
+                    cellule.append('"');
+                    i++;
+                } else {
+                    guillemets = !guillemets;
                 }
-
-                String[] cols = line.split(";|,|\t");
-                if (cols.length < 4)
-                    continue;
-
-                ReleveBancaire op = new ReleveBancaire();
-                op.setOrganizationId(organizationId);
-                op.setNew(true);
-
-                int idxDate    = detectColumnIndex(cols, "date", "operation", "valeur");
-                int idxLibelle = detectColumnIndex(cols, "libell", "description", "motif", "intitul");
-                int idxMontant = detectColumnIndex(cols, "montant", "credit", "debit", "amount");
-
-                op.setDateOperation(parseDate(cols[idxDate]).atStartOfDay());
-                op.setLibelle(normalizeLibelle(cols[idxLibelle]));
-
-                BigDecimal montant = parseMontant(cols, idxMontant);
-                op.setMontant(montant.abs());
-                op.setSens(montant.compareTo(BigDecimal.ZERO) >= 0 ? "C" : "D");
-                op.setCategorieDetectee(detecterCategorie(op.getLibelle()));
-
-                operations.add(op);
+            } else if (c == separateur && !guillemets) {
+                cellules.add(cellule.toString().trim());
+                cellule.setLength(0);
+            } else {
+                cellule.append(c);
             }
         }
-        return operations;
+        cellules.add(cellule.toString().trim());
+        return cellules;
     }
 
-    private int detectColumnIndex(String[] cols, String... keywords) {
-        for (int i = 0; i < cols.length; i++) {
-            String header = cols[i].toLowerCase();
-            for (String kw : keywords) {
-                if (header.contains(kw))
-                    return i;
-            }
-        }
-        return Math.min(0, cols.length - 1);
+    private static String cellule(List<String> cellules, int i) {
+        return i >= 0 && i < cellules.size() ? cellules.get(i) : "";
     }
 
-    private LocalDate parseDate(String text) {
-        String clean = text.trim().replace("\"", "");
-        for (DateTimeFormatter fmt : DATE_FORMATS) {
+    private static LocalDate date(String texte) {
+        String propre = texte.trim().toLowerCase(Locale.FRENCH);
+        for (DateTimeFormatter f : DATES) {
             try {
-                return LocalDate.parse(clean, fmt);
-            } catch (Exception ignored) {
+                return LocalDate.parse(propre, f);
+            } catch (java.time.format.DateTimeParseException e) {
+                // format suivant
             }
         }
-        return LocalDate.now();
-    }
-
-    private BigDecimal parseMontant(String[] cols, int idxMontant) {
-        try {
-            String val = cols[idxMontant].replaceAll("[^\\d,.-]", "").replace(",", ".");
-            return new BigDecimal(val);
-        } catch (Exception e) {
-            for (int i = 0; i < cols.length; i++) {
-                if (cols[i].toLowerCase().contains("credit") && !cols[i].isBlank()) {
-                    return new BigDecimal(cols[i].replaceAll("[^\\d.-]", "").replace(",", "."));
-                }
-                if (cols[i].toLowerCase().contains("debit") && !cols[i].isBlank()) {
-                    return new BigDecimal(cols[i].replaceAll("[^\\d.-]", "").replace(",", ".")).negate();
-                }
-            }
-        }
-        return BigDecimal.ZERO;
-    }
-
-    private String normalizeLibelle(String lib) {
-        return lib.replaceAll("\"", "").replaceAll(" +", " ").trim().toUpperCase();
-    }
-
-    private String detecterCategorie(String libelle) {
-        if (libelle.contains("VIR") || libelle.contains("VIREMENT"))   return "VIREMENT";
-        if (libelle.contains("CHQ") || libelle.contains("CHEQUE"))     return "CHEQUE";
-        if (libelle.contains("FRAIS") || libelle.contains("COMMISSION") || libelle.contains("AGIOS"))
-            return "FRAIS BANCAIRES";
-        if (libelle.contains("RETRAIT") || libelle.contains("GAB"))    return "RETRAIT";
-        if (libelle.contains("CARTE")  || libelle.contains("CB"))      return "CARTE";
-        return "AUTRE";
+        return null;
     }
 
     /**
-     * Parses a CSV bank statement and returns a list of transaction maps.
+     * {@code 1 234 567,89}, {@code 1.234.567,89} et {@code 1,234,567.89} donnent le même nombre.
+     * Un seul séparateur suivi de trois chiffres est un séparateur de milliers (« 150.000 » FCFA).
      */
-    public Mono<List<Map<String, Object>>> parseReleveCsv(FilePart file, String compte_bancaire) {
-        return parseReleveBancaire(file).map(operations -> {
-            List<Map<String, Object>> result = new ArrayList<>();
-            for (ReleveBancaire op : operations) {
-                result.add(Map.of(
-                        "date",      op.getDateOperation(),
-                        "libelle",   op.getLibelle(),
-                        "montant",   op.getMontant(),
-                        "sens",      op.getSens(),
-                        "categorie", op.getCategorieDetectee()));
-            }
-            return result;
-        });
+    static BigDecimal nombre(String texte) {
+        String t = texte.replaceAll("[^0-9,.()+-]", "");
+        boolean negatif = t.contains("-") || t.startsWith("(");
+        t = t.replaceAll("[()+-]", "");
+        if (t.isEmpty()) {
+            return null;
+        }
+        int dernier = Math.max(t.lastIndexOf(','), t.lastIndexOf('.'));
+        if (dernier >= 0) {
+            char s = t.charAt(dernier);
+            boolean unique = t.indexOf(s) == dernier;
+            boolean deuxSortes = t.indexOf(',') >= 0 && t.indexOf('.') >= 0;
+            boolean decimal = unique && (deuxSortes || t.length() - dernier - 1 != 3);
+            String entier = t.substring(0, dernier).replaceAll("[,.]", "");
+            t = decimal ? entier + "." + t.substring(dernier + 1) : entier + t.substring(dernier + 1);
+        }
+        try {
+            BigDecimal n = new BigDecimal(t).setScale(2, RoundingMode.HALF_UP);
+            return negatif ? n.negate() : n;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
-    public Mono<List<Map<String, Object>>> getListeReleves(UUID organization_id) {
-        return Mono.just(new ArrayList<>());
+    /** Colonnes séparées : un débit peut être écrit avec ou sans signe moins. */
+    private static BigDecimal soustraire(BigDecimal credit, BigDecimal debit) {
+        if (credit == null && debit == null) {
+            return null;
+        }
+        return (credit == null ? BigDecimal.ZERO : credit.abs()).subtract(debit == null ? BigDecimal.ZERO : debit.abs());
     }
 
-    public Mono<Map<String, Object>> importerReleveEnEcritures(UUID releve_id, String user) {
-        return Mono.just(Map.of(
-                "releve_id",        releve_id,
-                "ecritures_creees", 0,
-                "message",          "Import non implémenté"));
+    private static String categorie(String libelle) {
+        String l = sansAccent(libelle);
+        if (l.contains("frais") || l.contains("commission") || l.contains("agios")) {
+            return "FRAIS BANCAIRES";
+        }
+        if (l.contains("chq") || l.contains("cheque")) {
+            return "CHEQUE";
+        }
+        if (l.contains("retrait") || l.contains("gab")) {
+            return "RETRAIT";
+        }
+        if (l.matches("(^|.*\\W)vir(\\W.*|$)") || l.contains("virement")) {
+            return "VIREMENT";
+        }
+        return l.contains("carte") || l.matches("(^|.*\\W)cb(\\W.*|$)") ? "CARTE" : "AUTRE";
+    }
+
+    /** UTF-8, sinon l'encodage d'Excel sous Windows. */
+    private static String decoder(byte[] contenu) {
+        String texte;
+        try {
+            texte = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(contenu)).toString();
+        } catch (CharacterCodingException e) {
+            texte = new String(contenu, Charset.forName("windows-1252"));
+        }
+        return texte.startsWith("\uFEFF") ? texte.substring(1) : texte;
+    }
+
+    private static String sansAccent(String s) {
+        return Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT).trim();
+    }
+
+    private static String court(String s) {
+        return s.length() <= 255 ? s : s.substring(0, 255);
+    }
+
+    private static DateTimeFormatter format(String motif) {
+        return new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern(motif).toFormatter(Locale.FRENCH);
     }
 }

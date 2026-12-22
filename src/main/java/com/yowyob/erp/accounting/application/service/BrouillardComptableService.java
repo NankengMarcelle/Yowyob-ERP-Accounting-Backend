@@ -115,13 +115,15 @@ public class BrouillardComptableService implements BrouillardComptableUseCase {
                 .isNew(true)
                 .build();
 
-        return repository.save(draft)
+        // La notification part à part : on lui transmet l'espace (organisation, agence) de la requête.
+        return Mono.deferContextual(ctx -> repository.save(draft)
                 .doOnNext(savedDraft -> notificationService.notifyNewBrouillard(savedDraft)
+                        .contextWrite(ctx)
                         .subscribeOn(Schedulers.boundedElastic())
                         .subscribe(
                                 null,
                                 e -> log.error("Error sending async notification for draft {}: {}", savedDraft.getId(),
-                                        e.getMessage())));
+                                        e.getMessage()))));
     }
 
     public Mono<BrouillardComptable> saveBrouillard(BrouillardComptable brouillard) {

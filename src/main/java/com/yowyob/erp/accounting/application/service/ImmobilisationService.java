@@ -1,576 +1,511 @@
 package com.yowyob.erp.accounting.application.service;
-import com.yowyob.erp.accounting.domain.port.in.ImmobilisationUseCase;
-
-import com.yowyob.erp.accounting.infrastructure.web.dto.AmortissementLigneDto;
-import com.yowyob.erp.accounting.infrastructure.web.dto.ImmobilisationDto;
-import com.yowyob.erp.accounting.domain.model.AmortissementLigne;
-import com.yowyob.erp.accounting.domain.model.ExerciceComptable;
-import com.yowyob.erp.accounting.domain.model.Immobilisation;
-import com.yowyob.erp.accounting.infrastructure.persistence.repository.AmortissementLigneRepository;
-import com.yowyob.erp.accounting.infrastructure.persistence.repository.ExerciceComptableRepository;
-import com.yowyob.erp.accounting.infrastructure.persistence.repository.ImmobilisationRepository;
-import com.yowyob.erp.shared.domain.exception.BusinessException;
-import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
-import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.r2dbc.core.DatabaseClient;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.r2dbc.core.DatabaseClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.yowyob.erp.accounting.application.service.EcritureSystemeService.Ligne;
+import com.yowyob.erp.accounting.application.service.EcritureSystemeService.Piece;
+import com.yowyob.erp.accounting.application.service.EcritureSystemeService.Source;
+import com.yowyob.erp.accounting.domain.model.AmortissementLigne;
+import com.yowyob.erp.accounting.domain.model.Immobilisation;
+import com.yowyob.erp.accounting.domain.port.in.ImmobilisationUseCase;
+import com.yowyob.erp.accounting.infrastructure.persistence.repository.AmortissementLigneRepository;
+import com.yowyob.erp.accounting.infrastructure.persistence.repository.ExerciceComptableRepository;
+import com.yowyob.erp.accounting.infrastructure.persistence.repository.ImmobilisationRepository;
+import com.yowyob.erp.accounting.infrastructure.web.dto.AmortissementLigneDto;
+import com.yowyob.erp.accounting.infrastructure.web.dto.ImmobilisationDto;
+import com.yowyob.erp.config.organization.ReactiveOrganizationContext;
+import com.yowyob.erp.shared.domain.exception.BusinessException;
+import com.yowyob.erp.shared.domain.exception.ResourceNotFoundException;
+
+import lombok.RequiredArgsConstructor;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
 /**
- * Service de gestion des immobilisations et amortissements.
- * Méthodes supportées : LINEAIRE, DEGRESSIF, UNITES_PRODUCTION.
- * Inclut CRUD complet + cession/mise au rebut.
+ * Immobilisations : fiche du bien, tableau d'amortissement, dotations de l'exercice, cession et
+ * mise au rebut. Méthodes : LINEAIRE, DEGRESSIF, UNITES_PRODUCTION.
  */
 @Service
 @RequiredArgsConstructor
-@Slf4j
 public class ImmobilisationService implements ImmobilisationUseCase {
 
-    private final ImmobilisationRepository immo_repository;
-    private final AmortissementLigneRepository amort_repository;
-    private final ExerciceComptableRepository exercice_repository;
-    private final DatabaseClient databaseClient;
+    private static final DateTimeFormatter JOUR = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+    private static final String ACTIF = "ACTIF";
+    private static final String CEDE = "CEDE";
+    private static final String MISE_AU_REBUT = "MISE_AU_REBUT";
+    private static final String UNITES_PRODUCTION = "UNITES_PRODUCTION";
 
-    // ─────────────────────────────────────────────
-    // CRUD
-    // ─────────────────────────────────────────────
+    private final ImmobilisationRepository immoRepository;
+    private final AmortissementLigneRepository amortRepository;
+    private final ExerciceComptableRepository exerciceRepository;
+    private final EcritureSystemeService ecritures;
+    private final DatabaseClient db;
 
+    /** Organisation et personne de la requête. */
+    private record Contexte(UUID org, String user) {
+    }
+
+    private static Mono<Contexte> contexte() {
+        return ReactiveOrganizationContext.getOrganizationId()
+            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"), Contexte::new);
+    }
+
+    // ── Fiche du bien ──
+
+    @Override
     @Transactional
     public Mono<ImmobilisationDto> create(ImmobilisationDto dto) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"))
-            .flatMap(tuple -> {
-                UUID orgId = tuple.getT1();
-                String user = tuple.getT2();
-                Immobilisation entity = toEntity(dto);
-                entity.setId(UUID.randomUUID());
-                entity.setOrganizationId(orgId);
-                entity.setCreatedBy(user);
-                entity.setCreatedAt(LocalDateTime.now());
-                entity.setUpdatedAt(LocalDateTime.now());
-                entity.setStatut("ACTIF");
-                return immo_repository.save(entity).map(this::toDto);
-            });
+        return contexte().flatMap(c -> {
+            verifierFiche(dto);
+            Immobilisation immo = new Immobilisation();
+            remplir(immo, dto);
+            immo.setId(UUID.randomUUID());
+            immo.setOrganizationId(c.org());
+            immo.setStatut(ACTIF);
+            immo.setCreatedBy(c.user());
+            immo.setCreatedAt(LocalDateTime.now());
+            immo.setUpdatedAt(LocalDateTime.now());
+            return verifierComptes(c.org(), dto)
+                .then(Mono.defer(() -> immoRepository.save(immo)))
+                .onErrorMap(DuplicateKeyException.class, e -> codeDejaPris(dto))
+                .flatMap(enregistree -> calculerPlan(enregistree).thenReturn(enregistree))
+                .flatMap(this::avecCumul);
+        });
     }
 
+    @Override
     public Flux<ImmobilisationDto> findAll() {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .flatMapMany(orgId -> immo_repository.findByOrganizationId(orgId).map(this::toDto));
+        return contexte().flatMapMany(c -> cumuls(c.org()).flatMapMany(cumuls -> immoRepository
+            .findByOrganizationId(c.org())
+            .sort(Comparator.comparing(Immobilisation::getCode))
+            .map(i -> toDto(i, cumuls.getOrDefault(i.getId(), BigDecimal.ZERO)))));
     }
 
+    @Override
     public Flux<ImmobilisationDto> findByStatut(String statut) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .flatMapMany(orgId -> immo_repository.findByOrganizationIdAndStatut(orgId, statut).map(this::toDto));
+        return findAll().filter(i -> statut.equals(i.getStatut()));
     }
 
+    @Override
     public Mono<ImmobilisationDto> findById(UUID id) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .flatMap(orgId -> immo_repository.findById(id)
-                .filter(e -> orgId.equals(e.getOrganizationId()))
-                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())))
-                .map(this::toDto));
+        return contexte().flatMap(c -> bien(c.org(), id)).flatMap(this::avecCumul);
     }
 
+    @Override
     @Transactional
     public Mono<ImmobilisationDto> update(UUID id, ImmobilisationDto dto) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"))
-            .flatMap(tuple -> {
-                UUID orgId = tuple.getT1();
-                String user = tuple.getT2();
-                return immo_repository.findById(id)
-                    .filter(e -> orgId.equals(e.getOrganizationId()))
-                    .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())))
-                    .flatMap(existing -> {
-                        if (!"ACTIF".equals(existing.getStatut())) {
-                            return Mono.error(new BusinessException(
-                                "Impossible de modifier une immobilisation avec statut : " + existing.getStatut()));
-                        }
-                        existing.setCode(dto.getCode());
-                        existing.setLibelle(dto.getLibelle());
-                        existing.setDateAcquisition(dto.getDateAcquisition());
-                        existing.setValeurOrigine(dto.getValeurOrigine());
-                        existing.setValeurResiduelle(dto.getValeurResiduelle() != null ? dto.getValeurResiduelle() : BigDecimal.ZERO);
-                        existing.setDureeVie(dto.getDureeVie());
-                        existing.setMethodeAmortissement(dto.getMethodeAmortissement());
-                        existing.setCoefficientDegressif(dto.getCoefficientDegressif());
-                        existing.setCapaciteTotaleProduction(dto.getCapaciteTotaleProduction());
-                        existing.setCompteImmoId(dto.getCompteImmoId());
-                        existing.setCompteAmortId(dto.getCompteAmortId());
-                        existing.setCompteDotationId(dto.getCompteDotationId());
-                        existing.setUpdatedAt(LocalDateTime.now());
-                        existing.setUpdatedBy(user);
-                        existing.setNotNew();
-                        return immo_repository.save(existing).map(this::toDto);
-                    });
+        return contexte().flatMap(c -> bienActif(c.org(), id).flatMap(immo -> {
+            verifierFiche(dto);
+            boolean recalcul = changeLeCalcul(immo, dto);
+            return dejaComptabilise(id).flatMap(comptabilise -> {
+                if (recalcul && comptabilise) {
+                    return Mono.error(new BusinessException("Des amortissements de ce bien sont déjà comptabilisés : "
+                        + "sa valeur, sa date, sa durée, sa méthode et ses comptes ne peuvent plus changer."));
+                }
+                remplir(immo, dto);
+                immo.setUpdatedAt(LocalDateTime.now());
+                immo.setUpdatedBy(c.user());
+                immo.setNotNew();
+                return verifierComptes(c.org(), dto)
+                    .then(Mono.defer(() -> immoRepository.save(immo)))
+                    .onErrorMap(DuplicateKeyException.class, e -> codeDejaPris(dto))
+                    .flatMap(e -> recalcul ? calculerPlan(e).thenReturn(e) : Mono.just(e))
+                    .flatMap(this::avecCumul);
             });
+        }));
     }
 
+    @Override
     @Transactional
     public Mono<Void> delete(UUID id) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .flatMap(orgId -> immo_repository.findById(id)
-                .filter(e -> orgId.equals(e.getOrganizationId()))
-                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())))
-                .flatMap(existing -> {
-                    if (!"ACTIF".equals(existing.getStatut())) {
-                        return Mono.error(new BusinessException("Seules les immobilisations actives peuvent être supprimées."));
-                    }
-                    return amort_repository.findByImmoId(id)
-                        .filter(AmortissementLigne::isComptabilisee)
-                        .hasElements()
-                        .flatMap(hasPosted -> {
-                            if (hasPosted) {
-                                return Mono.error(new BusinessException(
-                                    "Impossible de supprimer : des amortissements ont déjà été comptabilisés."));
-                            }
-                            return amort_repository.findByImmoId(id)
-                                .flatMap(amort_repository::delete)
-                                .then(immo_repository.delete(existing));
-                        });
-                }));
+        return contexte().flatMap(c -> bienActif(c.org(), id)).flatMap(immo -> dejaComptabilise(id)
+            .flatMap(comptabilise -> comptabilise
+                ? Mono.error(new BusinessException(
+                    "Impossible de supprimer : des amortissements ont déjà été comptabilisés."))
+                : immoRepository.delete(immo)));
     }
 
+    // ── Tableau d'amortissement ──
+
+    @Override
+    public Flux<AmortissementLigneDto> getTableauAmortissement(UUID id) {
+        return contexte().flatMap(c -> bien(c.org(), id))
+            .flatMapMany(immo -> lignes(id)).map(this::toDto);
+    }
+
+    @Override
+    @Transactional
+    public Mono<Void> genererTableauAmortissement(UUID id) {
+        return contexte().flatMap(c -> bienActif(c.org(), id)).flatMap(immo -> {
+            if (UNITES_PRODUCTION.equals(immo.getMethodeAmortissement())) {
+                return Mono.error(new BusinessException(
+                    "Pour ce bien, indiquez d'abord la production prévue chaque année."));
+            }
+            return refuserSiComptabilise(id).then(Mono.defer(() -> calculerPlan(immo)));
+        });
+    }
+
+    @Override
+    @Transactional
+    public Mono<Void> genererTableauAmortissementUnitesProduction(UUID id, List<BigDecimal> unitesParAnnee) {
+        return contexte().flatMap(c -> bienActif(c.org(), id)).flatMap(immo -> {
+            if (!UNITES_PRODUCTION.equals(immo.getMethodeAmortissement())) {
+                return Mono.error(new BusinessException("Ce bien ne s'amortit pas selon la production."));
+            }
+            List<PlanAmortissement.Annuite> plan = PlanAmortissement.unitesProduction(immo.getValeurOrigine(),
+                immo.getValeurResiduelle(), immo.getDateAcquisition(), immo.getCapaciteTotaleProduction(), unitesParAnnee);
+            return refuserSiComptabilise(id).then(Mono.defer(() -> remplacerPlan(id, plan)));
+        });
+    }
+
+    private Mono<Void> calculerPlan(Immobilisation immo) {
+        BigDecimal valeur = immo.getValeurOrigine();
+        BigDecimal residuelle = immo.getValeurResiduelle();
+        return switch (immo.getMethodeAmortissement()) {
+            case "LINEAIRE" -> remplacerPlan(immo.getId(),
+                PlanAmortissement.lineaire(valeur, residuelle, immo.getDureeVie(), immo.getDateAcquisition()));
+            case "DEGRESSIF" -> remplacerPlan(immo.getId(), PlanAmortissement.degressif(valeur, residuelle,
+                immo.getDureeVie(), immo.getDateAcquisition(), immo.getCoefficientDegressif()));
+            // La production de chaque année est donnée ensuite.
+            case UNITES_PRODUCTION -> remplacerPlan(immo.getId(), List.of());
+            default -> Mono.error(new BusinessException(
+                "Méthode d'amortissement inconnue : " + immo.getMethodeAmortissement()));
+        };
+    }
+
+    private Mono<Void> remplacerPlan(UUID immoId, List<PlanAmortissement.Annuite> plan) {
+        return db.sql("DELETE FROM amortissements_lignes WHERE immo_id = :immo").bind("immo", immoId).then()
+            .thenMany(Flux.fromIterable(plan).concatMap(a -> db.sql("""
+                    INSERT INTO amortissements_lignes (id, immo_id, date_echeance, base_calcul, taux, annuite,
+                                                       cumul_amortissement, valeur_nette_comptable, comptabilisee)
+                    VALUES (gen_random_uuid(), :immo, :date, :base, :taux, :annuite, :cumul, :nette, false)
+                    """)
+                .bind("immo", immoId).bind("date", a.dateEcheance()).bind("base", a.base()).bind("taux", a.taux())
+                .bind("annuite", a.montant()).bind("cumul", a.cumul()).bind("nette", a.valeurNette()).then()))
+            .then();
+    }
+
+    // ── Dotations de l'exercice ──
+
+    /** Passe une écriture par bien pour l'exercice, et retourne le nombre de dotations enregistrées. */
+    @Override
+    @Transactional
+    public Mono<Integer> comptabiliserAmortissements(UUID exerciceId) {
+        return contexte().flatMap(c -> exerciceRepository.findById(exerciceId)
+            .filter(e -> c.org().equals(e.getOrganizationId()))
+            .switchIfEmpty(Mono.error(new BusinessException("Exercice introuvable.")))
+            .flatMap(exercice -> amortRepository
+                .findAComptabiliser(c.org(), exercice.getDate_debut(), exercice.getDate_fin())
+                .collectList()
+                .flatMapMany(Flux::fromIterable)
+                .concatMap(ligne -> bien(c.org(), ligne.getImmoId()).flatMap(immo ->
+                    comptabiliserDotation(c, immo, ligne, exerciceId, ligne.getDateEcheance(), ligne.getAnnuite())
+                        .thenReturn(ligne)))
+                .count().map(Long::intValue)));
+    }
+
+    private Mono<Void> comptabiliserDotation(Contexte c, Immobilisation immo, AmortissementLigne ligne,
+            UUID exerciceId, LocalDate date, BigDecimal montant) {
+        String libelle = "Dotation aux amortissements " + date.getYear() + " - " + immo.getLibelle();
+        return agence(immo).flatMap(agence -> ecritures.enregistrer(new Piece(c.org(), date, "AMORT", libelle, c.user(),
+                agence.orElse(null), List.of(
+                    Ligne.debit(immo.getCompteDotationId(), montant, libelle),
+                    Ligne.credit(immo.getCompteAmortId(), montant, libelle)))))
+            .flatMap(ecritureId -> {
+                ligne.setComptabilisee(true);
+                ligne.setEcritureId(ecritureId);
+                ligne.setExerciceId(exerciceId);
+                return amortRepository.save(ligne);
+            })
+            .then();
+    }
+
+    // ── Sortie du bien ──
+
     /**
-     * Cession d'une immobilisation : génère l'écriture de cession OHADA.
-     * Débit 481 (Créances sur cession), Crédit 28x (Amortissements cumulés),
-     * Crédit/Débit 82 (Produit/Perte de cession), Crédit 2x (Valeur brute).
+     * Cession : dotation de l'année jusqu'au jour de la vente, sortie du bien (81), puis prix de
+     * vente hors taxes (82) au débit du compte 485.
      */
+    @Override
     @Transactional
     public Mono<ImmobilisationDto> ceder(UUID id, ImmobilisationDto dto) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"))
-            .flatMap(tuple -> {
-                UUID orgId = tuple.getT1();
-                String user = tuple.getT2();
-                return immo_repository.findById(id)
-                    .filter(e -> orgId.equals(e.getOrganizationId()))
-                    .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())))
-                    .flatMap(immo -> {
-                        if (!"ACTIF".equals(immo.getStatut())) {
-                            return Mono.error(new BusinessException("Immobilisation non active."));
-                        }
-                        if (dto.getDateCession() == null || dto.getPrixCession() == null) {
-                            return Mono.error(new BusinessException("Date et prix de cession obligatoires."));
-                        }
-
-                        return getCumulAmortissement(id)
-                            .flatMap(cumulAmort -> {
-                                BigDecimal vnc = immo.getValeurOrigine().subtract(cumulAmort);
-                                BigDecimal prix = dto.getPrixCession();
-                                BigDecimal resultatCession = prix.subtract(vnc);
-                                boolean profit = resultatCession.compareTo(BigDecimal.ZERO) >= 0;
-
-                                String libelle = "Cession immobilisation : " + immo.getLibelle();
-                                LocalDate dateCession = dto.getDateCession();
-
-                                return creerEcritureSysteme(orgId, dateCession, libelle, "OD")
-                                    .flatMap(ecritureId -> {
-                                        // 481 Débit : créance sur cession
-                                        // 28x Débit : amortissements cumulés
-                                        // 2x  Crédit : valeur brute
-                                        // 82  Crédit/Débit : résultat de cession
-                                        List<Mono<Void>> ops = new ArrayList<>();
-                                        if (dto.getCompteProductCessionId() != null) {
-                                            ops.add(insererDetailEcritureDirect(ecritureId, orgId,
-                                                dto.getCompteProductCessionId(), prix, "DEBIT"));
-                                        }
-                                        ops.add(insererDetailEcritureDirect(ecritureId, orgId,
-                                            immo.getCompteAmortId(), cumulAmort, "DEBIT"));
-                                        ops.add(insererDetailEcritureDirect(ecritureId, orgId,
-                                            immo.getCompteImmoId(), immo.getValeurOrigine(), "CREDIT"));
-                                        if (dto.getCompteVNCId() != null && !profit) {
-                                            ops.add(insererDetailEcritureDirect(ecritureId, orgId,
-                                                dto.getCompteVNCId(), resultatCession.abs(), "DEBIT"));
-                                        } else if (dto.getCompteVNCId() != null && profit) {
-                                            ops.add(insererDetailEcritureDirect(ecritureId, orgId,
-                                                dto.getCompteVNCId(), resultatCession, "CREDIT"));
-                                        }
-                                        return Mono.when(ops);
-                                    })
-                                    .then(Mono.defer(() -> {
-                                        immo.setStatut("CEDE");
-                                        immo.setUpdatedAt(LocalDateTime.now());
-                                        immo.setUpdatedBy(user);
-                                        immo.setNotNew();
-                                        return immo_repository.save(immo).map(this::toDto);
-                                    }));
-                            });
-                    });
-            });
+        if (dto.getDateCession() == null || dto.getPrixCession() == null) {
+            return Mono.error(new BusinessException("Indiquez la date et le prix de cession."));
+        }
+        if (dto.getPrixCession().signum() < 0) {
+            return Mono.error(new BusinessException("Le prix de cession ne peut pas être négatif."));
+        }
+        return sortir(id, dto.getDateCession(), dto.getPrixCession(), CEDE);
     }
 
-    /**
-     * Mise au rebut d'une immobilisation.
-     */
+    /** Mise au rebut : le bien sort des livres sans prix de vente. */
+    @Override
     @Transactional
-    public Mono<ImmobilisationDto> mettreAuRebut(UUID id) {
-        return ReactiveOrganizationContext.getOrganizationId()
-            .zipWith(ReactiveOrganizationContext.getCurrentUser().defaultIfEmpty("system"))
-            .flatMap(tuple -> {
-                UUID orgId = tuple.getT1();
-                String user = tuple.getT2();
-                return immo_repository.findById(id)
-                    .filter(e -> orgId.equals(e.getOrganizationId()))
-                    .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())))
-                    .flatMap(immo -> {
-                        immo.setStatut("MISE_AU_REBUT");
-                        immo.setUpdatedAt(LocalDateTime.now());
-                        immo.setUpdatedBy(user);
-                        immo.setNotNew();
-                        return immo_repository.save(immo).map(this::toDto);
-                    });
-            });
+    public Mono<ImmobilisationDto> mettreAuRebut(UUID id, LocalDate date) {
+        return sortir(id, date != null ? date : LocalDate.now(), BigDecimal.ZERO, MISE_AU_REBUT);
     }
 
-    public Flux<AmortissementLigneDto> getTableauAmortissement(UUID id) {
-        return amort_repository.findByImmoId(id)
-            .map(l -> AmortissementLigneDto.builder()
-                .id(l.getId())
-                .immoId(l.getImmoId())
-                .dateEcheance(l.getDateEcheance())
-                .baseCalcul(l.getBaseCalcul())
-                .taux(l.getTaux())
-                .annuite(l.getAnnuite())
-                .cumulAmortissement(l.getCumulAmortissement())
-                .valeurNetteComptable(l.getValeurNetteComptable())
-                .comptabilisee(l.isComptabilisee())
-                .ecritureId(l.getEcritureId())
-                .build());
+    private Mono<ImmobilisationDto> sortir(UUID id, LocalDate date, BigDecimal prix, String statut) {
+        return contexte().flatMap(c -> bienActif(c.org(), id).flatMap(immo -> {
+            if (date.isBefore(immo.getDateAcquisition())) {
+                return Mono.error(new BusinessException("Le bien a été acquis le "
+                    + JOUR.format(immo.getDateAcquisition()) + " : il ne peut pas sortir avant."));
+            }
+            return amortirJusquA(c, immo, date)
+                .flatMap(cumul -> ecritureDeSortie(c, immo, date, prix, cumul, statut))
+                .flatMap(ecritureId -> {
+                    immo.setStatut(statut);
+                    immo.setDateSortie(date);
+                    immo.setPrixCession(prix);
+                    immo.setEcritureSortieId(ecritureId);
+                    immo.setUpdatedAt(LocalDateTime.now());
+                    immo.setUpdatedBy(c.user());
+                    immo.setNotNew();
+                    return immoRepository.save(immo);
+                })
+                .flatMap(this::avecCumul);
+        }));
     }
 
-    // ─────────────────────────────────────────────
-    // GÉNÉRATION DU TABLEAU D'AMORTISSEMENT
-    // ─────────────────────────────────────────────
-
-    @Transactional
-    public Mono<Void> genererTableauAmortissement(UUID immoId) {
-        return immo_repository.findById(immoId)
-            .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", immoId.toString())))
-            .flatMap(immo -> amort_repository.findByImmoId(immoId)
-                .filter(AmortissementLigne::isComptabilisee)
-                .hasElements()
-                .flatMap(hasPosted -> {
-                    if (hasPosted) {
-                        return Mono.error(new BusinessException(
-                            "Impossible de régénérer : des lignes ont déjà été comptabilisées."));
+    /** Amortit le bien jusqu'au jour de sa sortie, efface les annuités suivantes et retourne le cumul. */
+    private Mono<BigDecimal> amortirJusquA(Contexte c, Immobilisation immo, LocalDate sortie) {
+        return lignes(immo.getId()).collectList().flatMap(lignes -> {
+            boolean amortissable = immo.getValeurOrigine().compareTo(immo.getValeurResiduelle()) > 0;
+            if (lignes.isEmpty() && amortissable) {
+                return Mono.error(new BusinessException("Calculez d'abord le tableau d'amortissement de ce bien."));
+            }
+            LocalDate debutAnnee = LocalDate.of(sortie.getYear(), 1, 1);
+            LocalDate finAnnee = LocalDate.of(sortie.getYear(), 12, 31);
+            BigDecimal cumul = BigDecimal.ZERO;
+            AmortissementLigne enCours = null;
+            for (AmortissementLigne l : lignes) {
+                if (l.isComptabilisee()) {
+                    if (l.getDateEcheance().isAfter(finAnnee)) {
+                        return Mono.error(new BusinessException("La dotation de " + l.getDateEcheance().getYear()
+                            + " est déjà comptabilisée : la date de sortie doit être plus récente."));
                     }
-                    return amort_repository.findByImmoId(immoId)
-                        .flatMap(amort_repository::delete)
-                        .then(Mono.just(immo));
-                }))
-            .flatMap(immo -> {
-                String methode = immo.getMethodeAmortissement();
-                return switch (methode) {
-                    case "LINEAIRE" -> genererLineaire(immo);
-                    case "DEGRESSIF" -> genererDegressif(immo);
-                    case "UNITES_PRODUCTION" -> Mono.error(new BusinessException(
-                        "Pour UNITES_PRODUCTION, utilisez genererTableauAmortissementUnitesProduction(id, unitesPrevues[])"));
-                    default -> Mono.error(new BusinessException("Méthode inconnue : " + methode));
-                };
+                    cumul = cumul.add(l.getAnnuite());
+                } else if (l.getDateEcheance().isBefore(debutAnnee)) {
+                    return Mono.error(new BusinessException("Comptabilisez d'abord la dotation de l'année "
+                        + l.getDateEcheance().getYear() + " pour ce bien."));
+                } else if (!l.getDateEcheance().isAfter(finAnnee)) {
+                    enCours = l;
+                }
+            }
+            BigDecimal cumulAvant = cumul;
+            Mono<BigDecimal> dotation = enCours == null ? Mono.just(BigDecimal.ZERO)
+                : dotationPartielle(c, immo, enCours, cumulAvant, sortie);
+            return dotation.flatMap(d -> db
+                .sql("DELETE FROM amortissements_lignes WHERE immo_id = :immo AND comptabilisee = false")
+                .bind("immo", immo.getId()).then().thenReturn(cumulAvant.add(d)));
+        });
+    }
+
+    private Mono<BigDecimal> dotationPartielle(Contexte c, Immobilisation immo, AmortissementLigne ligne,
+            BigDecimal cumulAvant, LocalDate sortie) {
+        BigDecimal montant = ligne.getAnnuite()
+            .multiply(PlanAmortissement.partAcquise(immo.getDateAcquisition(), sortie))
+            .setScale(2, java.math.RoundingMode.HALF_UP);
+        if (montant.signum() == 0) {
+            return Mono.just(BigDecimal.ZERO);
+        }
+        ligne.setDateEcheance(sortie);
+        ligne.setAnnuite(montant);
+        ligne.setCumulAmortissement(cumulAvant.add(montant));
+        ligne.setValeurNetteComptable(immo.getValeurOrigine().subtract(ligne.getCumulAmortissement()));
+        return exerciceRepository.findByOrganizationId(c.org())
+            .filter(e -> !sortie.isBefore(e.getDate_debut()) && !sortie.isAfter(e.getDate_fin())).next()
+            .switchIfEmpty(Mono.error(() -> new BusinessException(
+                "Aucun exercice ne couvre le " + JOUR.format(sortie) + ".")))
+            .flatMap(e -> comptabiliserDotation(c, immo, ligne, e.getId(), sortie, montant))
+            .thenReturn(montant);
+    }
+
+    private Mono<UUID> ecritureDeSortie(Contexte c, Immobilisation immo, LocalDate date, BigDecimal prix,
+            BigDecimal cumul, String statut) {
+        String libelle = (CEDE.equals(statut) ? "Cession - " : "Mise au rebut - ") + immo.getLibelle();
+        BigDecimal valeurNette = immo.getValeurOrigine().subtract(cumul);
+        Mono<UUID> aucun = Mono.just(new UUID(0, 0));
+        return db.sql("SELECT no_compte FROM comptes WHERE id = :id").bind("id", immo.getCompteImmoId())
+            .map(l -> l.get("no_compte", String.class)).one()
+            .map(ImmobilisationService::famille)
+            .flatMap(f -> Mono.zip(
+                valeurNette.signum() == 0 ? aucun : ecritures.compte(c.org(), c.user(),
+                    "valeur comptable des biens sortis", "81" + f, "81"),
+                prix.signum() == 0 ? aucun : ecritures.compte(c.org(), c.user(),
+                    "produits des cessions", "82" + f, "82"),
+                prix.signum() == 0 ? aucun : ecritures.compte(c.org(), c.user(),
+                    "créances sur cessions d'immobilisations", "485"),
+                agence(immo)))
+            .flatMap(t -> {
+                List<Ligne> lignes = new ArrayList<>();
+                lignes.add(Ligne.debit(immo.getCompteAmortId(), cumul, "Reprise des amortissements"));
+                lignes.add(Ligne.debit(t.getT1(), valeurNette, "Valeur nette du bien sorti"));
+                lignes.add(Ligne.credit(immo.getCompteImmoId(), immo.getValeurOrigine(), "Sortie du bien"));
+                lignes.add(Ligne.debit(t.getT3(), prix, "Prix de cession à encaisser"));
+                lignes.add(Ligne.credit(t.getT2(), prix, "Prix de cession"));
+                return ecritures.enregistrer(new Piece(c.org(), date, CEDE.equals(statut) ? "CESSION" : "REBUT",
+                    libelle, c.user(), t.getT4().orElse(null), lignes));
             });
     }
 
-    @Transactional
-    public Mono<Void> genererTableauAmortissementUnitesProduction(UUID immoId, List<BigDecimal> unitesByYear) {
-        return immo_repository.findById(immoId)
-            .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", immoId.toString())))
-            .flatMap(immo -> {
-                if (!"UNITES_PRODUCTION".equals(immo.getMethodeAmortissement())) {
-                    return Mono.error(new BusinessException("L'immobilisation n'utilise pas la méthode UNITES_PRODUCTION."));
+    /** Fin des comptes 81/82 selon la nature du bien : 1 incorporel, 2 corporel, 6 financier. */
+    static String famille(String numeroCompteImmo) {
+        if (numeroCompteImmo.startsWith("20") || numeroCompteImmo.startsWith("21")) {
+            return "1";
+        }
+        return numeroCompteImmo.startsWith("26") || numeroCompteImmo.startsWith("27") ? "6" : "2";
+    }
+
+    // ── Utilitaires ──
+
+    private Mono<java.util.Optional<UUID>> agence(Immobilisation immo) {
+        return ecritures.agenceDe(Source.IMMOBILISATION, immo.getId())
+            .map(java.util.Optional::of).defaultIfEmpty(java.util.Optional.empty());
+    }
+
+    private Mono<Immobilisation> bien(UUID org, UUID id) {
+        return immoRepository.findById(id).filter(i -> org.equals(i.getOrganizationId()))
+            .switchIfEmpty(Mono.error(new ResourceNotFoundException("Immobilisation", id.toString())));
+    }
+
+    private Mono<Immobilisation> bienActif(UUID org, UUID id) {
+        return bien(org, id).flatMap(i -> ACTIF.equals(i.getStatut()) ? Mono.just(i)
+            : Mono.error(new BusinessException("Ce bien est déjà sorti (cédé ou mis au rebut).")));
+    }
+
+    private Flux<AmortissementLigne> lignes(UUID immoId) {
+        return amortRepository.findByImmoId(immoId).sort(Comparator.comparing(AmortissementLigne::getDateEcheance));
+    }
+
+    private Mono<Boolean> dejaComptabilise(UUID immoId) {
+        return amortRepository.findByImmoId(immoId).filter(AmortissementLigne::isComptabilisee).hasElements();
+    }
+
+    private Mono<Void> refuserSiComptabilise(UUID immoId) {
+        return dejaComptabilise(immoId).flatMap(c -> c
+            ? Mono.error(new BusinessException("Impossible de recalculer : des dotations sont déjà comptabilisées."))
+            : Mono.empty());
+    }
+
+    private Mono<java.util.Map<UUID, BigDecimal>> cumuls(UUID org) {
+        return db.sql("""
+                SELECT l.immo_id, SUM(l.annuite) AS cumul FROM amortissements_lignes l
+                JOIN immobilisations i ON i.id = l.immo_id
+                WHERE i.organization_id = :org AND l.comptabilisee GROUP BY l.immo_id
+                """).bind("org", org)
+            .map(l -> java.util.Map.entry(l.get("immo_id", UUID.class), l.get("cumul", BigDecimal.class))).all()
+            .collectMap(java.util.Map.Entry::getKey, java.util.Map.Entry::getValue);
+    }
+
+    private Mono<ImmobilisationDto> avecCumul(Immobilisation immo) {
+        return amortRepository.findByImmoId(immo.getId()).filter(AmortissementLigne::isComptabilisee)
+            .map(AmortissementLigne::getAnnuite).reduce(BigDecimal.ZERO, BigDecimal::add)
+            .map(cumul -> toDto(immo, cumul));
+    }
+
+    private Mono<Void> verifierComptes(UUID org, ImmobilisationDto dto) {
+        return db.sql("""
+                SELECT id, no_compte FROM comptes WHERE organization_id = :org AND id IN (:ids)
+                """).bind("org", org)
+            .bind("ids", List.of(dto.getCompteImmoId(), dto.getCompteAmortId(), dto.getCompteDotationId()))
+            .map(l -> java.util.Map.entry(l.get("id", UUID.class), l.get("no_compte", String.class))).all()
+            .collectMap(java.util.Map.Entry::getKey, java.util.Map.Entry::getValue)
+            .flatMap(numeros -> {
+                if (!numeros.containsKey(dto.getCompteImmoId()) || !numeros.containsKey(dto.getCompteAmortId())
+                    || !numeros.containsKey(dto.getCompteDotationId())) {
+                    return Mono.error(new BusinessException(
+                        "Un des comptes choisis n'existe pas dans cette organisation."));
                 }
-                if (immo.getCapaciteTotaleProduction() == null || immo.getCapaciteTotaleProduction().compareTo(BigDecimal.ZERO) <= 0) {
-                    return Mono.error(new BusinessException("Capacité totale de production non définie."));
+                if (numeros.size() < 3) {
+                    return Mono.error(new BusinessException(
+                        "Choisissez trois comptes différents : le bien, ses amortissements et la dotation."));
                 }
-                return amort_repository.findByImmoId(immoId)
-                    .flatMap(amort_repository::delete)
-                    .then(Mono.just(immo));
-            })
-            .flatMap(immo -> genererUnitesProduction(immo, unitesByYear));
+                return Mono.empty();
+            });
     }
 
-    // ─────────────────────────────────────────────
-    // MÉTHODE LINÉAIRE
-    // ─────────────────────────────────────────────
-
-    private Mono<Void> genererLineaire(Immobilisation immo) {
-        List<AmortissementLigne> schedule = new ArrayList<>();
-        BigDecimal base = immo.getValeurOrigine().subtract(immo.getValeurResiduelle());
-        BigDecimal annualRate = BigDecimal.valueOf(100)
-            .divide(BigDecimal.valueOf(immo.getDureeVie()), 4, RoundingMode.HALF_UP);
-        BigDecimal annualAnnuity = base.multiply(annualRate)
-            .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-
-        LocalDate acqDate = immo.getDateAcquisition();
-        BigDecimal cumul = BigDecimal.ZERO;
-
-        for (int year = 0; year <= immo.getDureeVie(); year++) {
-            LocalDate yearStart = acqDate.withDayOfYear(1).plusYears(year);
-            LocalDate yearEnd = yearStart.withMonth(12).withDayOfMonth(31);
-            BigDecimal annuity;
-
-            if (year == 0) {
-                long days = ChronoUnit.DAYS.between(acqDate, yearEnd) + 1;
-                annuity = annualAnnuity.multiply(BigDecimal.valueOf(days))
-                    .divide(BigDecimal.valueOf(360), 2, RoundingMode.HALF_UP);
-            } else if (year == immo.getDureeVie()) {
-                annuity = base.subtract(cumul);
-            } else {
-                annuity = annualAnnuity;
-            }
-
-            if (annuity.compareTo(BigDecimal.ZERO) <= 0) continue;
-
-            cumul = cumul.add(annuity);
-            schedule.add(buildLigne(immo.getId(), yearEnd, base, annualRate, annuity, cumul,
-                immo.getValeurOrigine().subtract(cumul)));
-
-            if (cumul.compareTo(base) >= 0) break;
+    private static void verifierFiche(ImmobilisationDto dto) {
+        BigDecimal residuelle = dto.getValeurResiduelle();
+        if (residuelle != null && (residuelle.signum() < 0 || residuelle.compareTo(dto.getValeurOrigine()) > 0)) {
+            throw new BusinessException("La valeur résiduelle doit être comprise entre 0 et la valeur d'origine.");
         }
-
-        return amort_repository.saveAll(schedule).then();
     }
 
-    // ─────────────────────────────────────────────
-    // MÉTHODE DÉGRESSIVE
-    // ─────────────────────────────────────────────
-
-    private Mono<Void> genererDegressif(Immobilisation immo) {
-        if (immo.getCoefficientDegressif() == null || immo.getCoefficientDegressif().compareTo(BigDecimal.ZERO) <= 0) {
-            return Mono.error(new BusinessException(
-                "Le coefficient dégressif est obligatoire (ex: 1.5, 2.0, 2.5) pour la méthode dégressive."));
-        }
-
-        List<AmortissementLigne> schedule = new ArrayList<>();
-        BigDecimal base = immo.getValeurOrigine().subtract(immo.getValeurResiduelle());
-        BigDecimal tauxLineaire = BigDecimal.ONE
-            .divide(BigDecimal.valueOf(immo.getDureeVie()), 6, RoundingMode.HALF_UP);
-        BigDecimal tauxDegressif = tauxLineaire.multiply(immo.getCoefficientDegressif());
-
-        LocalDate acqDate = immo.getDateAcquisition();
-        BigDecimal vnc = base; // valeur nette comptable restante
-        BigDecimal cumul = BigDecimal.ZERO;
-        int dureeRestante = immo.getDureeVie();
-
-        for (int year = 0; year < immo.getDureeVie(); year++) {
-            LocalDate yearStart = acqDate.withDayOfYear(1).plusYears(year);
-            LocalDate yearEnd = yearStart.withMonth(12).withDayOfMonth(31);
-
-            // On bascule en linéaire si le taux linéaire sur la durée restante > taux dégressif
-            BigDecimal tauxLineaireRestant = dureeRestante > 0
-                ? BigDecimal.ONE.divide(BigDecimal.valueOf(dureeRestante), 6, RoundingMode.HALF_UP)
-                : BigDecimal.ONE;
-
-            BigDecimal tauxRetenu = tauxDegressif.compareTo(tauxLineaireRestant) >= 0
-                ? tauxDegressif : tauxLineaireRestant;
-
-            BigDecimal annuity;
-            if (year == 0) {
-                // Prorata temporis première année
-                long days = ChronoUnit.DAYS.between(acqDate, yearEnd) + 1;
-                BigDecimal prorata = BigDecimal.valueOf(days)
-                    .divide(BigDecimal.valueOf(360), 6, RoundingMode.HALF_UP);
-                annuity = vnc.multiply(tauxRetenu).multiply(prorata).setScale(2, RoundingMode.HALF_UP);
-            } else if (year == immo.getDureeVie() - 1) {
-                annuity = vnc; // dernière annuité = VNC restante
-            } else {
-                annuity = vnc.multiply(tauxRetenu).setScale(2, RoundingMode.HALF_UP);
-            }
-
-            if (annuity.compareTo(BigDecimal.ZERO) <= 0) break;
-
-            vnc = vnc.subtract(annuity);
-            cumul = cumul.add(annuity);
-            dureeRestante--;
-
-            schedule.add(buildLigne(immo.getId(), yearEnd, base, tauxRetenu.multiply(BigDecimal.valueOf(100)), annuity, cumul,
-                immo.getValeurOrigine().subtract(cumul)));
-
-            if (vnc.compareTo(immo.getValeurResiduelle()) <= 0) break;
-        }
-
-        return amort_repository.saveAll(schedule).then();
+    private static boolean changeLeCalcul(Immobilisation immo, ImmobilisationDto dto) {
+        return !memeMontant(immo.getValeurOrigine(), dto.getValeurOrigine())
+            || !memeMontant(immo.getValeurResiduelle(), dto.getValeurResiduelle())
+            || !memeMontant(immo.getCoefficientDegressif(), dto.getCoefficientDegressif())
+            || !memeMontant(immo.getCapaciteTotaleProduction(), dto.getCapaciteTotaleProduction())
+            || !immo.getDureeVie().equals(dto.getDureeVie())
+            || !immo.getDateAcquisition().equals(dto.getDateAcquisition())
+            || !immo.getMethodeAmortissement().equals(methode(dto))
+            || !immo.getCompteImmoId().equals(dto.getCompteImmoId())
+            || !immo.getCompteAmortId().equals(dto.getCompteAmortId())
+            || !immo.getCompteDotationId().equals(dto.getCompteDotationId());
     }
 
-    // ─────────────────────────────────────────────
-    // MÉTHODE UNITÉS DE PRODUCTION
-    // ─────────────────────────────────────────────
-
-    private Mono<Void> genererUnitesProduction(Immobilisation immo, List<BigDecimal> unitesByYear) {
-        BigDecimal base = immo.getValeurOrigine().subtract(immo.getValeurResiduelle());
-        BigDecimal tauxUnitaire = base.divide(immo.getCapaciteTotaleProduction(), 6, RoundingMode.HALF_UP);
-
-        List<AmortissementLigne> schedule = new ArrayList<>();
-        LocalDate acqDate = immo.getDateAcquisition();
-        BigDecimal cumul = BigDecimal.ZERO;
-
-        for (int i = 0; i < unitesByYear.size(); i++) {
-            BigDecimal unites = unitesByYear.get(i);
-            BigDecimal annuity = unites.multiply(tauxUnitaire).setScale(2, RoundingMode.HALF_UP);
-            if (annuity.compareTo(BigDecimal.ZERO) <= 0) continue;
-
-            LocalDate yearEnd = acqDate.withDayOfYear(1).plusYears(i).withMonth(12).withDayOfMonth(31);
-            cumul = cumul.add(annuity);
-
-            schedule.add(buildLigne(immo.getId(), yearEnd, base, tauxUnitaire.multiply(BigDecimal.valueOf(100)),
-                annuity, cumul, immo.getValeurOrigine().subtract(cumul)));
-
-            if (cumul.compareTo(base) >= 0) break;
-        }
-
-        return amort_repository.saveAll(schedule).then();
+    private static boolean memeMontant(BigDecimal a, BigDecimal b) {
+        return orZero(a).compareTo(orZero(b)) == 0;
     }
 
-    // ─────────────────────────────────────────────
-    // COMPTABILISATION DES DOTATIONS
-    // ─────────────────────────────────────────────
-
-    @Transactional
-    public Mono<Void> comptabiliserAmortissements(UUID exerciceId) {
-        return exercice_repository.findById(exerciceId)
-            .switchIfEmpty(Mono.error(new ResourceNotFoundException("ExerciceComptable", exerciceId.toString())))
-            .flatMapMany(ex -> amort_repository.findByExerciceIdAndComptabiliseeFalse(exerciceId)
-                .flatMap(ligne -> immo_repository.findById(ligne.getImmoId())
-                    .flatMap(immo -> creerEcritureAmortissement(ex, immo, ligne))))
-            .then();
+    private static BigDecimal orZero(BigDecimal v) {
+        return v != null ? v : BigDecimal.ZERO;
     }
 
-    // ─────────────────────────────────────────────
-    // UTILITAIRES INTERNES
-    // ─────────────────────────────────────────────
-
-    private Mono<BigDecimal> getCumulAmortissement(UUID immoId) {
-        return amort_repository.findByImmoId(immoId)
-            .filter(AmortissementLigne::isComptabilisee)
-            .map(AmortissementLigne::getAnnuite)
-            .reduce(BigDecimal.ZERO, BigDecimal::add);
+    private static String methode(ImmobilisationDto dto) {
+        return dto.getMethodeAmortissement() != null ? dto.getMethodeAmortissement() : "LINEAIRE";
     }
 
-    private AmortissementLigne buildLigne(UUID immoId, LocalDate dateEcheance, BigDecimal base,
-            BigDecimal taux, BigDecimal annuity, BigDecimal cumul, BigDecimal vnc) {
-        return AmortissementLigne.builder()
-            .id(UUID.randomUUID())
-            .immoId(immoId)
-            .dateEcheance(dateEcheance)
-            .baseCalcul(base)
-            .taux(taux)
-            .annuite(annuity)
-            .cumulAmortissement(cumul)
-            .valeurNetteComptable(vnc)
-            .comptabilisee(false)
-            .build();
+    private static BusinessException codeDejaPris(ImmobilisationDto dto) {
+        return new BusinessException("Le code « " + dto.getCode() + " » est déjà utilisé par un autre bien.");
     }
 
-    private Mono<Void> creerEcritureAmortissement(ExerciceComptable ex, Immobilisation immo, AmortissementLigne ligne) {
-        String libelle = "Dotation amortissement " + ex.getCode() + " - " + immo.getLibelle();
-        return creerEcritureSysteme(ex.getOrganizationId(), ex.getDate_fin(), libelle, "OD")
-            .flatMap(ecritureId -> Mono.when(
-                insererDetailEcritureDirect(ecritureId, ex.getOrganizationId(), immo.getCompteDotationId(),
-                    ligne.getAnnuite(), "DEBIT"),
-                insererDetailEcritureDirect(ecritureId, ex.getOrganizationId(), immo.getCompteAmortId(),
-                    ligne.getAnnuite(), "CREDIT"))
-                .then(Mono.defer(() -> {
-                    ligne.setComptabilisee(true);
-                    ligne.setEcritureId(ecritureId);
-                    return amort_repository.save(ligne);
-                })))
-            .then();
+    private static void remplir(Immobilisation immo, ImmobilisationDto dto) {
+        immo.setCode(dto.getCode().trim());
+        immo.setLibelle(dto.getLibelle().trim());
+        immo.setDateAcquisition(dto.getDateAcquisition());
+        immo.setValeurOrigine(dto.getValeurOrigine());
+        immo.setValeurResiduelle(orZero(dto.getValeurResiduelle()));
+        immo.setDureeVie(dto.getDureeVie());
+        immo.setMethodeAmortissement(methode(dto));
+        immo.setCoefficientDegressif(dto.getCoefficientDegressif());
+        immo.setCapaciteTotaleProduction(dto.getCapaciteTotaleProduction());
+        immo.setCompteImmoId(dto.getCompteImmoId());
+        immo.setCompteAmortId(dto.getCompteAmortId());
+        immo.setCompteDotationId(dto.getCompteDotationId());
     }
 
-    private Mono<UUID> creerEcritureSysteme(UUID organizationId, LocalDate date, String libelle, String codeJournal) {
-        String sql = """
-            INSERT INTO ecritures_comptables
-            (id, organization_id, date_ecriture, libelle, journal_id, validee, created_at, numero_ecriture)
-            VALUES (:id, :organizationId, :date, :libelle, NULL, true, NOW(), :numero)
-            RETURNING id
-            """;
-        UUID id = UUID.randomUUID();
-        String numero = codeJournal + "-AMORT-" + UUID.randomUUID().toString().substring(0, 8);
-
-        return databaseClient.sql(sql)
-            .bind("id", id)
-            .bind("organizationId", organizationId)
-            .bind("date", date)
-            .bind("libelle", libelle)
-            .bind("numero", numero)
-            .map(row -> row.get("id", UUID.class))
-            .one();
+    private AmortissementLigneDto toDto(AmortissementLigne l) {
+        return AmortissementLigneDto.builder()
+            .id(l.getId()).immoId(l.getImmoId()).dateEcheance(l.getDateEcheance()).baseCalcul(l.getBaseCalcul())
+            .taux(l.getTaux()).annuite(l.getAnnuite()).cumulAmortissement(l.getCumulAmortissement())
+            .valeurNetteComptable(l.getValeurNetteComptable()).comptabilisee(l.isComptabilisee())
+            .ecritureId(l.getEcritureId()).build();
     }
 
-    private Mono<Void> insererDetailEcritureDirect(UUID ecritureId, UUID organizationId,
-            UUID compteId, BigDecimal montant, String sens) {
-        String sql = """
-            INSERT INTO details_ecritures
-            (id, ecriture_id, organization_id, compte_id, libelle, sens, montant_debit, montant_credit, date_ecriture, created_at)
-            VALUES (:id, :ecId, :tId, :cId, 'Dotation aux amortissements', :sens,
-                   CASE WHEN :sens = 'DEBIT' THEN :montant ELSE 0 END,
-                   CASE WHEN :sens = 'CREDIT' THEN :montant ELSE 0 END,
-                   NOW(), NOW())
-            """;
-        return databaseClient.sql(sql)
-            .bind("id", UUID.randomUUID())
-            .bind("ecId", ecritureId)
-            .bind("tId", organizationId)
-            .bind("cId", compteId)
-            .bind("sens", sens)
-            .bind("montant", montant)
-            .then();
-    }
-
-    // ─────────────────────────────────────────────
-    // MAPPING
-    // ─────────────────────────────────────────────
-
-    private ImmobilisationDto toDto(Immobilisation e) {
+    private ImmobilisationDto toDto(Immobilisation e, BigDecimal cumul) {
         return ImmobilisationDto.builder()
-            .id(e.getId())
-            .code(e.getCode())
-            .libelle(e.getLibelle())
-            .dateAcquisition(e.getDateAcquisition())
-            .valeurOrigine(e.getValeurOrigine())
-            .valeurResiduelle(e.getValeurResiduelle())
-            .dureeVie(e.getDureeVie())
-            .methodeAmortissement(e.getMethodeAmortissement())
-            .coefficientDegressif(e.getCoefficientDegressif())
-            .capaciteTotaleProduction(e.getCapaciteTotaleProduction())
-            .compteImmoId(e.getCompteImmoId())
-            .compteAmortId(e.getCompteAmortId())
-            .compteDotationId(e.getCompteDotationId())
-            .statut(e.getStatut())
-            .createdAt(e.getCreatedAt())
-            .updatedAt(e.getUpdatedAt())
-            .createdBy(e.getCreatedBy())
-            .build();
-    }
-
-    private Immobilisation toEntity(ImmobilisationDto dto) {
-        return Immobilisation.builder()
-            .code(dto.getCode())
-            .libelle(dto.getLibelle())
-            .dateAcquisition(dto.getDateAcquisition())
-            .valeurOrigine(dto.getValeurOrigine())
-            .valeurResiduelle(dto.getValeurResiduelle() != null ? dto.getValeurResiduelle() : BigDecimal.ZERO)
-            .dureeVie(dto.getDureeVie())
-            .methodeAmortissement(dto.getMethodeAmortissement() != null ? dto.getMethodeAmortissement() : "LINEAIRE")
-            .coefficientDegressif(dto.getCoefficientDegressif())
-            .capaciteTotaleProduction(dto.getCapaciteTotaleProduction())
-            .compteImmoId(dto.getCompteImmoId())
-            .compteAmortId(dto.getCompteAmortId())
-            .compteDotationId(dto.getCompteDotationId())
-            .statut("ACTIF")
-            .build();
+            .id(e.getId()).code(e.getCode()).libelle(e.getLibelle()).dateAcquisition(e.getDateAcquisition())
+            .valeurOrigine(e.getValeurOrigine()).valeurResiduelle(e.getValeurResiduelle()).dureeVie(e.getDureeVie())
+            .methodeAmortissement(e.getMethodeAmortissement()).coefficientDegressif(e.getCoefficientDegressif())
+            .capaciteTotaleProduction(e.getCapaciteTotaleProduction()).compteImmoId(e.getCompteImmoId())
+            .compteAmortId(e.getCompteAmortId()).compteDotationId(e.getCompteDotationId()).statut(e.getStatut())
+            .dateCession(e.getDateSortie()).prixCession(e.getPrixCession()).ecritureSortieId(e.getEcritureSortieId())
+            .cumulAmortissements(cumul)
+            .valeurNette(ACTIF.equals(e.getStatut()) ? e.getValeurOrigine().subtract(cumul) : BigDecimal.ZERO)
+            .createdAt(e.getCreatedAt()).updatedAt(e.getUpdatedAt()).createdBy(e.getCreatedBy()).build();
     }
 }
